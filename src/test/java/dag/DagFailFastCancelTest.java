@@ -2,8 +2,10 @@ package dag;
 
 import org.junit.jupiter.api.Test;
 
+import java.util.EnumSet;
 import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -63,6 +65,22 @@ class DagFailFastCancelTest {
                 interrupted.countDown();
                 return input + "-late";
             }
+        }
+    }
+
+    static class BarrierFailingOperator implements Operator {
+        final IllegalStateException failure;
+        private final CyclicBarrier barrier;
+
+        BarrierFailingOperator(CyclicBarrier barrier, String message) {
+            this.barrier = barrier;
+            this.failure = new IllegalStateException(message);
+        }
+
+        @OpExecute
+        public String execute() throws Exception {
+            barrier.await(5, TimeUnit.SECONDS);
+            throw failure;
         }
     }
 
@@ -321,5 +339,48 @@ class DagFailFastCancelTest {
         assertEquals(Status.SUCCEEDED, handle.await().status());
         assertEquals(Status.SUCCEEDED, result.nodeStatus("ok"));
         assertEquals("kept", result.output("ok", String.class));
+    }
+
+    @Test
+    void whenConcurrentNodesFailFirstFailureIsRecordedAndOtherIsCancelled() throws Exception {
+        ExecutorService executor = daemonPool(2);
+        try {
+            CyclicBarrier barrier = new CyclicBarrier(2);
+            BarrierFailingOperator alpha = new BarrierFailingOperator(barrier, "alpha-boom");
+            BarrierFailingOperator beta = new BarrierFailingOperator(barrier, "beta-boom");
+            Node alphaNode = Node.builder().id("alpha").operator(alpha).build();
+            Node betaNode = Node.builder().id("beta").operator(beta).build();
+            Dag dag = Dag.builder().nodes(alphaNode, betaNode).build();
+
+            ExecutionResult result = DagEngine.builder().executor(executor).build()
+                    .execute(dag).await();
+
+            assertEquals(Status.FAILED, result.status());
+            String failedNodeId = result.failedNodeId().orElseThrow();
+            if (failedNodeId.equals("alpha")) {
+                assertEquals(Status.FAILED, result.nodeStatus("alpha"));
+                assertEquals(Status.CANCELLED, result.nodeStatus("beta"));
+                assertSame(alpha.failure, result.failure().orElseThrow());
+            } else {
+                assertEquals("beta", failedNodeId);
+                assertEquals(Status.CANCELLED, result.nodeStatus("alpha"));
+                assertEquals(Status.FAILED, result.nodeStatus("beta"));
+                assertSame(beta.failure, result.failure().orElseThrow());
+            }
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void statusModelIncludesPendingRunningSucceededFailedAndCancelled() {
+        assertEquals(
+                EnumSet.of(
+                        Status.PENDING,
+                        Status.RUNNING,
+                        Status.SUCCEEDED,
+                        Status.FAILED,
+                        Status.CANCELLED),
+                EnumSet.allOf(Status.class));
     }
 }
