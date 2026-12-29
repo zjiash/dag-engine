@@ -3,12 +3,14 @@ package dag;
 import java.lang.reflect.Array;
 import java.lang.reflect.GenericArrayType;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Type;
 import java.lang.reflect.TypeVariable;
 import java.lang.reflect.WildcardType;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Deque;
 import java.util.IdentityHashMap;
@@ -30,14 +32,17 @@ public final class Dag {
     private final List<Node> nodes;
     private final List<Edge> edges;
     private final Map<String, Method> executeMethods;
+    private final Map<String, Method> fallbackMethods;
     private final List<Node> topologicalOrder;
     private final Integer maxParallelism;
 
     private Dag(List<Node> nodes, List<Edge> edges, Map<String, Method> executeMethods,
-                List<Node> topologicalOrder, Integer maxParallelism) {
+                Map<String, Method> fallbackMethods, List<Node> topologicalOrder,
+                Integer maxParallelism) {
         this.nodes = Collections.unmodifiableList(new ArrayList<>(nodes));
         this.edges = Collections.unmodifiableList(new ArrayList<>(edges));
         this.executeMethods = Collections.unmodifiableMap(new LinkedHashMap<>(executeMethods));
+        this.fallbackMethods = Collections.unmodifiableMap(new LinkedHashMap<>(fallbackMethods));
         this.topologicalOrder = Collections.unmodifiableList(new ArrayList<>(topologicalOrder));
         this.maxParallelism = maxParallelism;
     }
@@ -64,6 +69,10 @@ public final class Dag {
 
     Method executeMethod(String nodeId) {
         return executeMethods.get(nodeId);
+    }
+
+    Method fallbackMethod(String nodeId) {
+        return fallbackMethods.get(nodeId);
     }
 
     List<Node> topologicalOrder() {
@@ -103,6 +112,66 @@ public final class Dag {
         }
         found.trySetAccessible();
         return found;
+    }
+
+    private static Method findFallbackMethod(Node node, Method executeMethod) {
+        Class<?> operatorClass = node.operator().getClass();
+        for (Class<?> type = operatorClass; type != null && type != Object.class;
+                type = type.getSuperclass()) {
+            for (Method method : type.getDeclaredMethods()) {
+                if (method.isAnnotationPresent(OpFallback.class)
+                        && !method.isBridge() && !method.isSynthetic()
+                        && !Modifier.isPublic(method.getModifiers())) {
+                    throw new DagValidationException("Node '" + node.id() + "': operator "
+                            + operatorClass.getName() + " declares non-public @OpFallback method '"
+                            + method.getName() + "'; @OpFallback methods must be public");
+                }
+            }
+        }
+        Method fallback = null;
+        for (Method method : operatorClass.getMethods()) {
+            if (method.isAnnotationPresent(OpFallback.class)
+                    && !method.isBridge() && !method.isSynthetic()) {
+                if (fallback != null) {
+                    throw new DagValidationException("Node '" + node.id() + "': operator "
+                            + operatorClass.getName()
+                            + " must have at most one public @OpFallback method, found multiple: "
+                            + fallback.getName() + ", " + method.getName());
+                }
+                fallback = method;
+            }
+        }
+        if (fallback == null) {
+            return null;
+        }
+        Type[] executeParameters = executeMethod.getGenericParameterTypes();
+        Type[] fallbackParameters = fallback.getGenericParameterTypes();
+        boolean parametersMatch = executeParameters.length == fallbackParameters.length;
+        if (parametersMatch) {
+            for (int i = 0; i < executeParameters.length; i++) {
+                if (!hasSameTypeArgument(executeParameters[i], fallbackParameters[i])) {
+                    parametersMatch = false;
+                    break;
+                }
+            }
+        }
+        if (!parametersMatch) {
+            throw new DagValidationException("Node '" + node.id() + "': @OpFallback method '"
+                    + fallback.getName() + "' parameter types "
+                    + Arrays.toString(fallbackParameters)
+                    + " must exactly match @OpExecute method '" + executeMethod.getName()
+                    + "' parameter types " + Arrays.toString(executeParameters));
+        }
+        Type executeReturnType = executeMethod.getGenericReturnType();
+        Type fallbackReturnType = fallback.getGenericReturnType();
+        if (!hasSameTypeArgument(executeReturnType, fallbackReturnType)) {
+            throw new DagValidationException("Node '" + node.id() + "': @OpFallback method '"
+                    + fallback.getName() + "' return type '" + fallbackReturnType.getTypeName()
+                    + "' must exactly match @OpExecute method '" + executeMethod.getName()
+                    + "' return type '" + executeReturnType.getTypeName() + "'");
+        }
+        fallback.trySetAccessible();
+        return fallback;
     }
 
     private static boolean isOutputAssignableToParameter(Type outputType, Type parameterType) {
@@ -256,6 +325,7 @@ public final class Dag {
             }
             Map<String, Node> nodesById = new LinkedHashMap<>();
             Map<String, Method> executeMethods = new LinkedHashMap<>();
+            Map<String, Method> fallbackMethods = new LinkedHashMap<>();
             for (Node node : nodes) {
                 if (node == null) {
                     throw new DagValidationException("Node must not be null");
@@ -272,8 +342,12 @@ public final class Dag {
                             "Node '" + id + "' must be bound to a non-null Operator");
                 }
                 Method method = findSingleExecuteMethod(node);
+                Method fallback = findFallbackMethod(node, method);
                 nodesById.put(id, node);
                 executeMethods.put(id, method);
+                if (fallback != null) {
+                    fallbackMethods.put(id, fallback);
+                }
             }
 
             Set<Node> nodeSet = Collections.newSetFromMap(new IdentityHashMap<>());
@@ -360,7 +434,7 @@ public final class Dag {
                 }
             }
 
-            return new Dag(nodes, edges, executeMethods, order, maxParallelism);
+            return new Dag(nodes, edges, executeMethods, fallbackMethods, order, maxParallelism);
         }
     }
 }
