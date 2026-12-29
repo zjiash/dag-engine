@@ -16,9 +16,11 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -28,14 +30,22 @@ import java.util.function.Consumer;
  * Executes {@link Dag} definitions asynchronously on a worker pool.
  *
  * <p>When built without an explicit {@link ExecutorService}, the engine owns a bounded pool sized
- * to the number of available processors. {@link #close()} shuts down only an engine-owned pool; an
+ * to the number of available processors, backed by a bounded task queue of
+ * {@value #DEFAULT_TASK_QUEUE_CAPACITY} entries. A submission rejected by a saturated executor
+ * fails the node and triggers fail-fast. {@link #close()} shuts down only an engine-owned pool; an
  * executor supplied by the caller is left untouched.
+ *
+ * <p>Listener callbacks are dispatched asynchronously on engine-owned daemon threads, never on the
+ * caller thread of {@link #execute(Dag, Context)}.
  */
 public final class DagEngine implements AutoCloseable {
+
+    private static final int DEFAULT_TASK_QUEUE_CAPACITY = 1024;
 
     private final ExecutorService executor;
     private final boolean ownsExecutor;
     private final ScheduledExecutorService timeoutScheduler;
+    private final ExecutorService eventExecutor;
     private final List<ExecutionListener> listeners;
 
     private DagEngine(ExecutorService executor, boolean ownsExecutor,
@@ -43,6 +53,7 @@ public final class DagEngine implements AutoCloseable {
         this.executor = executor;
         this.ownsExecutor = ownsExecutor;
         this.timeoutScheduler = createTimeoutScheduler();
+        this.eventExecutor = createEventExecutor();
         this.listeners = listeners;
     }
 
@@ -53,6 +64,7 @@ public final class DagEngine implements AutoCloseable {
     @Override
     public void close() {
         timeoutScheduler.shutdownNow();
+        eventExecutor.shutdown();
         if (ownsExecutor) {
             executor.shutdown();
         }
@@ -79,7 +91,8 @@ public final class DagEngine implements AutoCloseable {
      */
     public ExecutionHandle execute(Dag dag, Context context) {
         Objects.requireNonNull(dag, "dag must not be null");
-        Execution execution = new Execution(dag, executor, timeoutScheduler, context, listeners);
+        Execution execution = new Execution(
+                dag, executor, timeoutScheduler, eventExecutor, context, listeners);
         return execution.start();
     }
 
@@ -124,14 +137,20 @@ public final class DagEngine implements AutoCloseable {
         }
 
         private static ExecutorService defaultExecutor() {
+            int threads = Math.max(1, Runtime.getRuntime().availableProcessors());
             AtomicInteger threadCount = new AtomicInteger();
-            return Executors.newFixedThreadPool(
-                    Math.max(1, Runtime.getRuntime().availableProcessors()),
+            return new ThreadPoolExecutor(
+                    threads,
+                    threads,
+                    0L,
+                    TimeUnit.MILLISECONDS,
+                    new LinkedBlockingQueue<>(DEFAULT_TASK_QUEUE_CAPACITY),
                     runnable -> {
                         Thread thread = new Thread(runnable, "dag-engine-" + threadCount.incrementAndGet());
                         thread.setDaemon(true);
                         return thread;
-                    });
+                    },
+                    new ThreadPoolExecutor.AbortPolicy());
         }
     }
 
@@ -145,12 +164,22 @@ public final class DagEngine implements AutoCloseable {
         return scheduler;
     }
 
+    private static ExecutorService createEventExecutor() {
+        AtomicInteger threadCount = new AtomicInteger();
+        return Executors.newCachedThreadPool(runnable -> {
+            Thread thread = new Thread(runnable, "dag-engine-events-" + threadCount.incrementAndGet());
+            thread.setDaemon(true);
+            return thread;
+        });
+    }
+
     private static final class Execution {
 
         private final Dag dag;
         private final ExecutorService executor;
         private final Context context;
         private final ScheduledExecutorService timeoutScheduler;
+        private final ExecutorService eventExecutor;
         private final List<ExecutionListener> listeners;
         private final String executionId = UUID.randomUUID().toString();
         private final ExecutionHandle handle;
@@ -159,8 +188,7 @@ public final class DagEngine implements AutoCloseable {
         private final Deque<QueuedEvent> eventQueue = new ArrayDeque<>();
         private long lastEnqueuedSeq;
         private long deliveredSeq;
-        private boolean draining;
-        private Thread drainingThread;
+        private boolean drainScheduled;
         private final Map<String, Status> nodeStatuses = new LinkedHashMap<>();
         private final Map<String, Object> outputs = new LinkedHashMap<>();
         private final Set<String> fallbackNodes = new LinkedHashSet<>();
@@ -169,6 +197,7 @@ public final class DagEngine implements AutoCloseable {
         private final Map<String, List<Edge>> outgoingEdges = new LinkedHashMap<>();
         private final Map<String, Integer> remainingPredecessors = new LinkedHashMap<>();
         private final Map<String, Attempt> currentAttempts = new LinkedHashMap<>();
+        private final Set<Attempt> liveAttempts = new LinkedHashSet<>();
         private final Deque<Node> ready = new ArrayDeque<>();
         private final Integer maxParallelism;
 
@@ -178,11 +207,13 @@ public final class DagEngine implements AutoCloseable {
         private boolean dispatching;
 
         private Execution(Dag dag, ExecutorService executor,
-                          ScheduledExecutorService timeoutScheduler, Context context,
+                          ScheduledExecutorService timeoutScheduler,
+                          ExecutorService eventExecutor, Context context,
                           List<ExecutionListener> listeners) {
             this.dag = dag;
             this.executor = executor;
             this.timeoutScheduler = timeoutScheduler;
+            this.eventExecutor = eventExecutor;
             this.context = context;
             this.listeners = listeners;
             this.handle = new ExecutionHandle(executionId, this::cancel);
@@ -215,7 +246,7 @@ public final class DagEngine implements AutoCloseable {
             synchronized (lock) {
                 enqueueEventLocked(listener -> listener.workflowStarted(executionId));
             }
-            flushEvents();
+            scheduleEventDrain();
             dispatch();
             return handle;
         }
@@ -223,70 +254,67 @@ public final class DagEngine implements AutoCloseable {
         /**
          * Queues a listener notification in event order. Callers that perform state transitions
          * must call this while holding {@link #lock} so the queue order matches transition order.
+         *
+         * @return the event's sequence number
          */
-        private void enqueueEventLocked(Consumer<ExecutionListener> callback) {
+        private long enqueueEventLocked(Consumer<ExecutionListener> callback) {
+            return enqueueEventLocked(callback, null);
+        }
+
+        private long enqueueEventLocked(Consumer<ExecutionListener> callback,
+                                        Runnable afterDelivered) {
             synchronized (eventMonitor) {
-                lastEnqueuedSeq++;
-                eventQueue.addLast(new QueuedEvent(lastEnqueuedSeq, callback));
+                long seq = ++lastEnqueuedSeq;
+                eventQueue.addLast(new QueuedEvent(seq, callback, afterDelivered));
+                return seq;
             }
         }
 
         /**
-         * Synchronously delivers every event queued so far, in queue order, to all listeners.
-         * Callbacks run outside {@link #lock} and outside {@link #eventMonitor}; listener
-         * exceptions are caught per listener so they cannot affect execution or other listeners.
-         * Concurrent callers cooperate through a single drainer so callbacks are serialized.
+         * Ensures a single drainer task is scheduled on the engine's event executor. The drainer
+         * delivers queued events in sequence order to every listener; if a listener callback
+         * triggers new state transitions (for example by calling {@code cancel()}), the new events
+         * are appended to the same queue and delivered afterwards, never re-entrantly.
          */
-        private void flushEvents() {
-            long target;
+        private void scheduleEventDrain() {
             synchronized (eventMonitor) {
-                target = lastEnqueuedSeq;
+                if (drainScheduled) {
+                    return;
+                }
+                drainScheduled = true;
             }
-            boolean ownsDrain = false;
-            boolean interrupted = false;
             try {
-                while (true) {
-                    QueuedEvent event;
-                    synchronized (eventMonitor) {
-                        if (deliveredSeq >= target) {
-                            return;
-                        }
-                        if (draining && drainingThread != Thread.currentThread()) {
-                            try {
-                                eventMonitor.wait();
-                            } catch (InterruptedException e) {
-                                interrupted = true;
-                            }
-                            continue;
-                        }
-                        if (!draining) {
-                            draining = true;
-                            drainingThread = Thread.currentThread();
-                            ownsDrain = true;
-                        }
-                        event = eventQueue.pollFirst();
-                        if (event == null) {
-                            return;
-                        }
-                    }
-                    deliver(event);
-                    synchronized (eventMonitor) {
-                        if (event.seq > deliveredSeq) {
-                            deliveredSeq = event.seq;
-                        }
+                eventExecutor.execute(this::drainEvents);
+            } catch (RuntimeException rejected) {
+                // The internal event pool is shut down; still deliver queued events.
+                drainEvents();
+            }
+        }
+
+        private void drainEvents() {
+            while (true) {
+                QueuedEvent event;
+                synchronized (eventMonitor) {
+                    event = eventQueue.pollFirst();
+                    if (event == null) {
+                        drainScheduled = false;
                         eventMonitor.notifyAll();
+                        return;
                     }
                 }
-            } finally {
-                if (ownsDrain) {
-                    synchronized (eventMonitor) {
-                        draining = false;
-                        drainingThread = null;
-                        eventMonitor.notifyAll();
+                deliver(event);
+                synchronized (eventMonitor) {
+                    if (event.seq > deliveredSeq) {
+                        deliveredSeq = event.seq;
                     }
+                    eventMonitor.notifyAll();
                 }
-                if (interrupted) {
-                    Thread.currentThread().interrupt();
+                if (event.afterDelivered != null) {
+                    try {
+                        event.afterDelivered.run();
+                    } catch (Throwable ignored) {
+                        // Post-delivery actions must not stall the drainer.
+                    }
                 }
             }
         }
@@ -301,19 +329,30 @@ public final class DagEngine implements AutoCloseable {
             }
         }
 
+        private void awaitEventDelivery(long sequence) {
+            synchronized (eventMonitor) {
+                while (deliveredSeq < sequence) {
+                    try {
+                        eventMonitor.wait();
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    }
+                }
+            }
+        }
+
         private void cancel() {
-            Completion completion;
             synchronized (lock) {
                 if (terminal) {
                     return;
                 }
-                completion = finishLocked(Status.CANCELLED, null, null);
+                finishLocked(Status.CANCELLED, null, null);
             }
-            publish(completion);
+            scheduleEventDrain();
         }
 
         private void dispatch() {
-            Completion completion = null;
             synchronized (lock) {
                 if (dispatching) {
                     return;
@@ -330,11 +369,13 @@ public final class DagEngine implements AutoCloseable {
                         }
                         nodeStatuses.put(next.id(), Status.RUNNING);
                         running++;
-                        enqueueEventLocked(listener -> listener.nodeStarted(executionId, next.id()));
+                        long nodeStartedSeq = enqueueEventLocked(listener ->
+                                listener.nodeStarted(executionId, next.id()));
                         try {
-                            submitAttemptLocked(next, false, argumentsForLocked(next));
+                            submitAttemptLocked(next, AttemptKind.MAIN,
+                                    argumentsForLocked(next), nodeStartedSeq);
                         } catch (RuntimeException rejection) {
-                            completion = nodeFailedLocked(next, rejection, false);
+                            failNodeLocked(next, rejection, AttemptKind.MAIN);
                             break;
                         }
                     }
@@ -342,9 +383,7 @@ public final class DagEngine implements AutoCloseable {
                     dispatching = false;
                 }
             }
-            if (completion != null) {
-                publish(completion);
-            }
+            scheduleEventDrain();
         }
 
         private List<Object> argumentsForLocked(Node node) {
@@ -355,11 +394,14 @@ public final class DagEngine implements AutoCloseable {
             return args;
         }
 
-        private void submitAttemptLocked(Node node, boolean fallback, List<Object> args) {
-            Method method = fallback ? dag.fallbackMethod(node.id()) : dag.executeMethod(node.id());
-            Attempt attempt = new Attempt(node, method, args, fallback);
+        private void submitAttemptLocked(Node node, AttemptKind kind, List<Object> args,
+                                         long startEventSeq) {
+            Method method = kind.isFallback()
+                    ? dag.fallbackMethod(node.id())
+                    : dag.executeMethod(node.id());
+            Attempt attempt = new Attempt(node, method, args, kind, startEventSeq);
             currentAttempts.put(node.id(), attempt);
-            if (fallback) {
+            if (kind.isFallback()) {
                 fallbackNodes.add(node.id());
             }
             try {
@@ -377,38 +419,46 @@ public final class DagEngine implements AutoCloseable {
                     return;
                 }
                 attempt.thread = Thread.currentThread();
+                liveAttempts.add(attempt);
                 if (attempt.timeout != null) {
                     attempt.timer = timeoutScheduler.schedule(() -> onAttemptTimeout(attempt),
                             attempt.timeout.toNanos(), TimeUnit.NANOSECONDS);
                 }
             }
-            // Deliver events queued before this attempt (nodeStarted in particular) before the
-            // node logic runs, then make sure the attempt was not cancelled or timed out meanwhile.
-            flushEvents();
-            synchronized (lock) {
-                if (isStaleLocked(attempt)) {
-                    Thread.interrupted();
-                    return;
-                }
-            }
-            Object output = null;
-            Throwable failure = null;
             try {
-                output = invokeWithContext(node, attempt.method, attempt.args);
-            } catch (Throwable thrown) {
-                failure = thrown;
+                // Deliver events queued before this attempt (workflowStarted, nodeStarted, or
+                // nodeFallbackStarted) synchronously to listeners before running node logic.
+                awaitEventDelivery(attempt.startEventSeq);
+                synchronized (lock) {
+                    if (isStaleLocked(attempt)) {
+                        Thread.interrupted();
+                        return;
+                    }
+                }
+                Object output = null;
+                Throwable failure = null;
+                try {
+                    output = invokeWithContext(node, attempt.method, attempt.args);
+                } catch (Throwable thrown) {
+                    failure = thrown;
+                } finally {
+                    Thread.interrupted();
+                }
+                if (failure == null) {
+                    onAttemptCompleted(attempt, output);
+                } else {
+                    onAttemptFailed(attempt, failure);
+                }
             } finally {
+                synchronized (lock) {
+                    liveAttempts.remove(attempt);
+                }
                 Thread.interrupted();
-            }
-            if (failure == null) {
-                onAttemptCompleted(attempt, output);
-            } else {
-                onAttemptFailed(attempt, failure);
             }
         }
 
         private void onAttemptCompleted(Attempt attempt, Object output) {
-            Completion completion = null;
+            boolean finished = false;
             synchronized (lock) {
                 if (isStaleLocked(attempt)) {
                     cancelTimer(attempt);
@@ -431,46 +481,29 @@ public final class DagEngine implements AutoCloseable {
                     }
                 }
                 if (succeededCount == nodesById.size()) {
-                    completion = finishLocked(Status.SUCCEEDED, null, null);
+                    finishLocked(Status.SUCCEEDED, null, null);
+                    finished = true;
                 }
             }
-            if (completion != null) {
-                publish(completion);
-            } else {
-                flushEvents();
+            scheduleEventDrain();
+            if (!finished) {
                 dispatch();
             }
         }
 
         private void onAttemptFailed(Attempt attempt, Throwable failure) {
-            Completion completion = null;
             synchronized (lock) {
                 if (isStaleLocked(attempt)) {
                     cancelTimer(attempt);
                     return;
                 }
                 cancelTimer(attempt);
-                Node node = attempt.node;
-                currentAttempts.remove(node.id());
-                if (!attempt.fallback && dag.fallbackMethod(node.id()) != null) {
-                    enqueueEventLocked(listener ->
-                            listener.nodeFallbackStarted(executionId, node.id(), failure));
-                    try {
-                        submitAttemptLocked(node, true, attempt.args);
-                    } catch (RuntimeException rejection) {
-                        completion = nodeFailedLocked(node, rejection, true);
-                    }
-                } else {
-                    completion = nodeFailedLocked(node, failure, attempt.fallback);
-                }
+                handleAttemptFailureLocked(attempt, failure);
             }
-            if (completion != null) {
-                publish(completion);
-            }
+            scheduleEventDrain();
         }
 
         private void onAttemptTimeout(Attempt attempt) {
-            Completion completion = null;
             synchronized (lock) {
                 if (isStaleLocked(attempt)) {
                     return;
@@ -479,24 +512,32 @@ public final class DagEngine implements AutoCloseable {
                 if (attempt.thread != null) {
                     attempt.thread.interrupt();
                 }
-                Node node = attempt.node;
-                currentAttempts.remove(node.id());
-                if (!attempt.fallback && dag.fallbackMethod(node.id()) != null) {
-                    Throwable cause = timeoutFailure(attempt);
-                    enqueueEventLocked(listener ->
-                            listener.nodeFallbackStarted(executionId, node.id(), cause));
-                    try {
-                        submitAttemptLocked(node, true, attempt.args);
-                    } catch (RuntimeException rejection) {
-                        completion = nodeFailedLocked(node, rejection, true);
-                    }
-                } else {
-                    completion = nodeFailedLocked(node, timeoutFailure(attempt),
-                            attempt.fallback);
-                }
+                handleAttemptFailureLocked(attempt, timeoutFailure(attempt));
             }
-            if (completion != null) {
-                publish(completion);
+            scheduleEventDrain();
+        }
+
+        /**
+         * Shared failure path for thrown exceptions and timeouts: starts the fallback when a
+         * primary attempt with a configured fallback failed, otherwise fails the node.
+         */
+        private void handleAttemptFailureLocked(Attempt attempt, Throwable failure) {
+            Node node = attempt.node;
+            currentAttempts.remove(node.id());
+            if (attempt.kind == AttemptKind.MAIN && dag.fallbackMethod(node.id()) != null) {
+                startFallbackLocked(node, failure, attempt.args);
+            } else {
+                failNodeLocked(node, failure, attempt.kind);
+            }
+        }
+
+        private void startFallbackLocked(Node node, Throwable cause, List<Object> args) {
+            long fallbackStartedSeq = enqueueEventLocked(listener ->
+                    listener.nodeFallbackStarted(executionId, node.id(), cause));
+            try {
+                submitAttemptLocked(node, AttemptKind.FALLBACK, args, fallbackStartedSeq);
+            } catch (RuntimeException rejection) {
+                failNodeLocked(node, rejection, AttemptKind.FALLBACK);
             }
         }
 
@@ -506,20 +547,20 @@ public final class DagEngine implements AutoCloseable {
                     || currentAttempts.get(node.id()) != attempt;
         }
 
-        private Completion nodeFailedLocked(Node node, Throwable failure, boolean usedFallback) {
+        private void failNodeLocked(Node node, Throwable failure, AttemptKind kind) {
             nodeStatuses.put(node.id(), Status.FAILED);
             enqueueEventLocked(listener -> listener.nodeFailed(executionId, node.id(), failure));
-            if (usedFallback) {
+            if (kind.isFallback()) {
                 fallbackNodes.add(node.id());
             }
             running--;
             currentAttempts.remove(node.id());
-            return finishLocked(Status.FAILED, node.id(), failure);
+            finishLocked(Status.FAILED, node.id(), failure);
         }
 
         private static TimeoutException timeoutFailure(Attempt attempt) {
             return new TimeoutException("Node '" + attempt.node.id() + "' "
-                    + (attempt.fallback ? "fallback" : "main logic")
+                    + (attempt.kind.isFallback() ? "fallback" : "main logic")
                     + " timed out after " + attempt.timeout.toMillis() + "ms");
         }
 
@@ -530,9 +571,9 @@ public final class DagEngine implements AutoCloseable {
             }
         }
 
-        private Completion finishLocked(Status finalStatus, String failedNodeId, Throwable failure) {
+        private void finishLocked(Status finalStatus, String failedNodeId, Throwable failure) {
             terminal = true;
-            List<Thread> threadsToInterrupt = new ArrayList<>();
+            handle.setStatus(finalStatus);
             List<String> cancelledNodeIds = new ArrayList<>();
             for (Map.Entry<String, Status> entry : nodeStatuses.entrySet()) {
                 Status nodeStatus = entry.getValue();
@@ -542,13 +583,17 @@ public final class DagEngine implements AutoCloseable {
                     cancelledNodeIds.add(entry.getKey());
                 }
             }
-            for (Map.Entry<String, Attempt> entry : currentAttempts.entrySet()) {
-                Attempt attempt = entry.getValue();
+            // Interrupt every attempt whose thread is still alive, including attempts that were
+            // abandoned after a timeout and are no longer in currentAttempts.
+            for (Attempt attempt : liveAttempts) {
                 cancelTimer(attempt);
                 Thread thread = attempt.thread;
-                if (thread != null && !entry.getKey().equals(failedNodeId)) {
-                    threadsToInterrupt.add(thread);
+                if (thread != null && thread != Thread.currentThread()) {
+                    thread.interrupt();
                 }
+            }
+            for (Attempt attempt : currentAttempts.values()) {
+                cancelTimer(attempt);
             }
             currentAttempts.clear();
             ready.clear();
@@ -559,19 +604,9 @@ public final class DagEngine implements AutoCloseable {
                 enqueueEventLocked(listener ->
                         listener.nodeCancelled(executionId, cancelledNodeId));
             }
-            enqueueEventLocked(listener -> listener.workflowFinished(executionId, result));
-            return new Completion(finalStatus, result, threadsToInterrupt);
-        }
-
-        private void publish(Completion completion) {
-            for (Thread thread : completion.threadsToInterrupt) {
-                if (thread != Thread.currentThread()) {
-                    thread.interrupt();
-                }
-            }
-            handle.setStatus(completion.status);
-            flushEvents();
-            handle.future().complete(completion.result);
+            enqueueEventLocked(
+                    listener -> listener.workflowFinished(executionId, result),
+                    () -> handle.future().complete(result));
         }
 
         private Object invokeWithContext(Node node, Method method, List<Object> args)
@@ -595,22 +630,40 @@ public final class DagEngine implements AutoCloseable {
             }
         }
 
+        private enum AttemptKind {
+            MAIN(false),
+            FALLBACK(true);
+
+            private final boolean fallback;
+
+            AttemptKind(boolean fallback) {
+                this.fallback = fallback;
+            }
+
+            boolean isFallback() {
+                return fallback;
+            }
+        }
+
         private final class Attempt {
             private final Node node;
             private final Method method;
             private final List<Object> args;
-            private final boolean fallback;
+            private final AttemptKind kind;
+            private final long startEventSeq;
             private final Duration timeout;
 
             private Thread thread;
             private ScheduledFuture<?> timer;
             private boolean timedOut;
 
-            private Attempt(Node node, Method method, List<Object> args, boolean fallback) {
+            private Attempt(Node node, Method method, List<Object> args, AttemptKind kind,
+                            long startEventSeq) {
                 this.node = node;
                 this.method = method;
                 this.args = args;
-                this.fallback = fallback;
+                this.kind = kind;
+                this.startEventSeq = startEventSeq;
                 this.timeout = node.timeout().orElse(null);
             }
         }
@@ -618,22 +671,13 @@ public final class DagEngine implements AutoCloseable {
         private static final class QueuedEvent {
             private final long seq;
             private final Consumer<ExecutionListener> callback;
+            private final Runnable afterDelivered;
 
-            private QueuedEvent(long seq, Consumer<ExecutionListener> callback) {
+            private QueuedEvent(long seq, Consumer<ExecutionListener> callback,
+                                Runnable afterDelivered) {
                 this.seq = seq;
                 this.callback = callback;
-            }
-        }
-
-        private static final class Completion {
-            private final Status status;
-            private final ExecutionResult result;
-            private final List<Thread> threadsToInterrupt;
-
-            private Completion(Status status, ExecutionResult result, List<Thread> threadsToInterrupt) {
-                this.status = status;
-                this.result = result;
-                this.threadsToInterrupt = threadsToInterrupt;
+                this.afterDelivered = afterDelivered;
             }
         }
     }

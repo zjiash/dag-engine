@@ -9,13 +9,13 @@ import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -108,20 +108,18 @@ class DagTimeoutTest {
     }
 
     static class IndependentBudgetOperator implements Operator {
-        private final long waitPastPrimaryDeadlineMillis;
+        private final Duration fallbackHold;
         private final CountDownLatch primaryRelease = new CountDownLatch(1);
         private final CountDownLatch probe = new CountDownLatch(1);
         final CountDownLatch fallbackStarted = new CountDownLatch(1);
         final CountDownLatch fallbackInterrupted = new CountDownLatch(1);
-        private volatile long primaryStartedNanos;
 
-        IndependentBudgetOperator(long waitPastPrimaryDeadlineMillis) {
-            this.waitPastPrimaryDeadlineMillis = waitPastPrimaryDeadlineMillis;
+        IndependentBudgetOperator(Duration fallbackHold) {
+            this.fallbackHold = fallbackHold;
         }
 
         @OpExecute
         public String execute() throws InterruptedException {
-            primaryStartedNanos = System.nanoTime();
             primaryRelease.await();
             return "primary-late";
         }
@@ -129,16 +127,13 @@ class DagTimeoutTest {
         @OpFallback
         public String fallback() throws InterruptedException {
             fallbackStarted.countDown();
-            long target = primaryStartedNanos
-                    + TimeUnit.MILLISECONDS.toNanos(waitPastPrimaryDeadlineMillis);
-            long remaining = target - System.nanoTime();
-            if (remaining > 0) {
-                try {
-                    probe.await(remaining, TimeUnit.NANOSECONDS);
-                } catch (InterruptedException e) {
-                    fallbackInterrupted.countDown();
-                    throw e;
-                }
+            try {
+                // Hold for part of this attempt's own budget; a budget wrongly consumed by the
+                // timed-out primary would interrupt the fallback long before this elapses.
+                probe.await(fallbackHold.toNanos(), TimeUnit.NANOSECONDS);
+            } catch (InterruptedException e) {
+                fallbackInterrupted.countDown();
+                throw e;
             }
             return "fallback-ok";
         }
@@ -272,12 +267,60 @@ class DagTimeoutTest {
         }
     }
 
-    private static ExecutorService daemonPool(int threads) {
-        return Executors.newFixedThreadPool(threads, runnable -> {
-            Thread thread = new Thread(runnable);
-            thread.setDaemon(true);
-            return thread;
-        });
+    static class StubbornPrimaryWithFallbackOperator implements Operator {
+        final CountDownLatch primaryFirstInterrupt = new CountDownLatch(1);
+        final CountDownLatch primarySecondInterrupt = new CountDownLatch(1);
+        final CountDownLatch fallbackStarted = new CountDownLatch(1);
+        final CountDownLatch primaryRelease = new CountDownLatch(1);
+        final CountDownLatch fallbackRelease = new CountDownLatch(1);
+        final CountDownLatch lateFinished = new CountDownLatch(1);
+        private final AtomicInteger primaryInterrupts = new AtomicInteger();
+
+        @OpExecute
+        public String execute() {
+            while (true) {
+                try {
+                    primaryRelease.await();
+                    break;
+                } catch (InterruptedException e) {
+                    if (primaryInterrupts.incrementAndGet() == 1) {
+                        primaryFirstInterrupt.countDown();
+                    } else {
+                        primarySecondInterrupt.countDown();
+                    }
+                }
+            }
+            try {
+                return "late-primary";
+            } finally {
+                lateFinished.countDown();
+            }
+        }
+
+        @OpFallback
+        public String fallback() throws InterruptedException {
+            fallbackStarted.countDown();
+            fallbackRelease.await();
+            return "fallback-value";
+        }
+    }
+
+    static class FailingAfterLatchesOperator implements Operator {
+        final IllegalStateException failure = new IllegalStateException("fail-fast");
+        private final CountDownLatch first;
+        private final CountDownLatch second;
+
+        FailingAfterLatchesOperator(CountDownLatch first, CountDownLatch second) {
+            this.first = first;
+            this.second = second;
+        }
+
+        @OpExecute
+        public String execute() throws InterruptedException {
+            first.await(5, TimeUnit.SECONDS);
+            second.await(5, TimeUnit.SECONDS);
+            throw failure;
+        }
     }
 
     @Test
@@ -388,7 +431,7 @@ class DagTimeoutTest {
     @Test
     void mainAndFallbackEachGetTheirOwnFullTimeoutBudget() throws Exception {
         Duration timeout = Duration.ofMillis(200);
-        IndependentBudgetOperator operator = new IndependentBudgetOperator(300);
+        IndependentBudgetOperator operator = new IndependentBudgetOperator(Duration.ofMillis(100));
         Node node = Node.builder().id("node").operator(operator).timeout(timeout).build();
         Dag dag = Dag.builder().node(node).build();
 
@@ -409,7 +452,7 @@ class DagTimeoutTest {
     @Test
     void fallbackTimeoutFailsNodeAndTriggersFailFast() throws Exception {
         Duration timeout = Duration.ofMillis(150);
-        ExecutorService executor = daemonPool(2);
+        ExecutorService executor = TestExecutors.daemonPool(2);
         InterruptibleBlockingOperator other = new InterruptibleBlockingOperator();
         ThrowingPrimaryBlockingFallbackOperator failing =
                 new ThrowingPrimaryBlockingFallbackOperator(other.started);
@@ -565,6 +608,77 @@ class DagTimeoutTest {
             assertThrows(IllegalStateException.class, () -> result.output("node", String.class));
         } finally {
             operator.release.countDown();
+        }
+    }
+
+    @Test
+    void cancelInterruptsAbandonedTimedOutAttemptAndDiscardsItsLateResult() throws Exception {
+        StubbornPrimaryWithFallbackOperator operator = new StubbornPrimaryWithFallbackOperator();
+        Node node = Node.builder().id("node").operator(operator)
+                .timeout(Duration.ofMillis(120)).build();
+        Dag dag = Dag.builder().node(node).build();
+
+        try (DagEngine engine = DagEngine.builder().build()) {
+            ExecutionHandle handle = engine.execute(dag);
+            try {
+                assertTrue(operator.fallbackStarted.await(5, TimeUnit.SECONDS));
+                assertTrue(operator.primaryFirstInterrupt.await(5, TimeUnit.SECONDS));
+                assertEquals(Status.RUNNING, handle.status());
+
+                handle.cancel();
+
+                ExecutionResult result = handle.future().get(5, TimeUnit.SECONDS);
+                assertEquals(Status.CANCELLED, handle.status());
+                assertEquals(Status.CANCELLED, result.status());
+                assertEquals(Status.CANCELLED, result.nodeStatus("node"));
+                assertTrue(operator.primarySecondInterrupt.await(5, TimeUnit.SECONDS),
+                        "abandoned timed-out primary attempt must be interrupted on cancel");
+            } finally {
+                operator.primaryRelease.countDown();
+                operator.fallbackRelease.countDown();
+            }
+            assertTrue(operator.lateFinished.await(5, TimeUnit.SECONDS));
+            assertThrows(IllegalStateException.class,
+                    () -> handle.await().output("node", String.class));
+        }
+    }
+
+    @Test
+    void failFastInterruptsAbandonedTimedOutAttemptAndDiscardsItsLateResult() throws Exception {
+        ExecutorService executor = TestExecutors.daemonPool(3);
+        try {
+            StubbornPrimaryWithFallbackOperator operator = new StubbornPrimaryWithFallbackOperator();
+            FailingAfterLatchesOperator failing = new FailingAfterLatchesOperator(
+                    operator.primaryFirstInterrupt, operator.fallbackStarted);
+            Node node = Node.builder().id("node").operator(operator)
+                    .timeout(Duration.ofMillis(120)).build();
+            Node failingNode = Node.builder().id("failing").operator(failing).build();
+            Dag dag = Dag.builder().nodes(node, failingNode).build();
+
+            try (DagEngine engine = DagEngine.builder().executor(executor).build()) {
+                ExecutionHandle handle = engine.execute(dag);
+                try {
+                    assertTrue(operator.primaryFirstInterrupt.await(5, TimeUnit.SECONDS));
+                    ExecutionResult result = handle.future().get(5, TimeUnit.SECONDS);
+
+                    assertEquals(Status.FAILED, result.status());
+                    assertEquals(Optional.of("failing"), result.failedNodeId());
+                    assertSame(failing.failure, result.failure().orElseThrow());
+                    assertEquals(Status.CANCELLED, result.nodeStatus("node"));
+                    assertTrue(operator.primarySecondInterrupt.await(5, TimeUnit.SECONDS),
+                            "abandoned timed-out primary attempt must be interrupted on fail-fast");
+                } finally {
+                    operator.primaryRelease.countDown();
+                    operator.fallbackRelease.countDown();
+                }
+                assertTrue(operator.lateFinished.await(5, TimeUnit.SECONDS));
+                ExecutionResult result = handle.await();
+                assertEquals(Status.CANCELLED, result.nodeStatus("node"));
+                assertThrows(IllegalStateException.class,
+                        () -> result.output("node", String.class));
+            }
+        } finally {
+            executor.shutdownNow();
         }
     }
 
