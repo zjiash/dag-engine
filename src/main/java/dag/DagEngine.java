@@ -486,6 +486,7 @@ public final class DagEngine implements AutoCloseable {
 
         private Completion nodeFailedLocked(Node node, Throwable failure, boolean usedFallback) {
             nodeStatuses.put(node.id(), Status.FAILED);
+            enqueueEventLocked(listener -> listener.nodeFailed(executionId, node.id(), failure));
             if (usedFallback) {
                 fallbackNodes.add(node.id());
             }

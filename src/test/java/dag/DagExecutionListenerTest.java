@@ -26,6 +26,15 @@ class DagExecutionListenerTest {
         }
     }
 
+    static class FailingOperator implements Operator {
+        final IllegalStateException failure = new IllegalStateException("boom");
+
+        @OpExecute
+        public String execute() {
+            throw failure;
+        }
+    }
+
     private static Node node(String id, Operator operator) {
         return Node.builder().id(id).operator(operator).build();
     }
@@ -89,6 +98,53 @@ class DagExecutionListenerTest {
             assertEquals(List.of("seed", "seed-suffix"), succeededOutputs);
             assertSame(result, finishedResult.get());
             assertEquals(Status.SUCCEEDED, result.status());
+        }
+    }
+
+    @Test
+    void nodeFailureEmitsNodeFailedWithFailureBeforeWorkflowFinished() throws Exception {
+        List<String> events = Collections.synchronizedList(new ArrayList<>());
+        AtomicReference<Throwable> failedFailure = new AtomicReference<>();
+        AtomicReference<ExecutionResult> finishedResult = new AtomicReference<>();
+        ExecutionListener listener = new ExecutionListener() {
+            @Override
+            public void workflowStarted(String executionId) {
+                events.add("workflowStarted");
+            }
+
+            @Override
+            public void nodeStarted(String executionId, String nodeId) {
+                events.add("nodeStarted:" + nodeId);
+            }
+
+            @Override
+            public void nodeFailed(String executionId, String nodeId, Throwable failure) {
+                events.add("nodeFailed:" + nodeId);
+                failedFailure.set(failure);
+            }
+
+            @Override
+            public void workflowFinished(String executionId, ExecutionResult result) {
+                events.add("workflowFinished");
+                finishedResult.set(result);
+            }
+        };
+        FailingOperator operator = new FailingOperator();
+        Dag dag = Dag.builder().node(node("failing", operator)).build();
+
+        try (DagEngine engine = DagEngine.builder().listener(listener).build()) {
+            ExecutionResult result = engine.execute(dag).await();
+
+            assertEquals(
+                    List.of(
+                            "workflowStarted",
+                            "nodeStarted:failing",
+                            "nodeFailed:failing",
+                            "workflowFinished"),
+                    events);
+            assertSame(operator.failure, failedFailure.get());
+            assertSame(result, finishedResult.get());
+            assertEquals(Status.FAILED, result.status());
         }
     }
 }
