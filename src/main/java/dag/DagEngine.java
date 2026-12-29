@@ -436,6 +436,8 @@ public final class DagEngine implements AutoCloseable {
                 Node node = attempt.node;
                 currentAttempts.remove(node.id());
                 if (!attempt.fallback && dag.fallbackMethod(node.id()) != null) {
+                    enqueueEventLocked(listener ->
+                            listener.nodeFallbackStarted(executionId, node.id(), failure));
                     try {
                         submitAttemptLocked(node, true, attempt.args);
                     } catch (RuntimeException rejection) {
@@ -463,6 +465,9 @@ public final class DagEngine implements AutoCloseable {
                 Node node = attempt.node;
                 currentAttempts.remove(node.id());
                 if (!attempt.fallback && dag.fallbackMethod(node.id()) != null) {
+                    Throwable cause = timeoutFailure(attempt);
+                    enqueueEventLocked(listener ->
+                            listener.nodeFallbackStarted(executionId, node.id(), cause));
                     try {
                         submitAttemptLocked(node, true, attempt.args);
                     } catch (RuntimeException rejection) {
