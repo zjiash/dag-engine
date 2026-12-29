@@ -6,6 +6,8 @@ import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -74,6 +76,58 @@ class DagFailFastCancelTest {
         }
     }
 
+    static class StubbornOperator implements Operator {
+        enum LateOutcome { RETURN, THROW }
+
+        final CountDownLatch interrupted = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
+        private final CountDownLatch allStarted;
+        private final LateOutcome outcome;
+
+        StubbornOperator(CountDownLatch allStarted, LateOutcome outcome) {
+            this.allStarted = allStarted;
+            this.outcome = outcome;
+        }
+
+        @OpExecute
+        public String execute() {
+            allStarted.countDown();
+            boolean wasInterrupted = false;
+            while (true) {
+                try {
+                    release.await();
+                    break;
+                } catch (InterruptedException e) {
+                    wasInterrupted = true;
+                    interrupted.countDown();
+                }
+            }
+            if (outcome == LateOutcome.THROW) {
+                throw new IllegalStateException("late-boom");
+            }
+            return wasInterrupted ? "late-result" : "released";
+        }
+    }
+
+    static class TrackingExecutor extends ThreadPoolExecutor {
+        final CountDownLatch finishedTasks;
+
+        TrackingExecutor(int threads, int tasks) {
+            super(threads, threads, 0L, TimeUnit.MILLISECONDS, new LinkedBlockingQueue<>(),
+                    runnable -> {
+                        Thread thread = new Thread(runnable);
+                        thread.setDaemon(true);
+                        return thread;
+                    });
+            this.finishedTasks = new CountDownLatch(tasks);
+        }
+
+        @Override
+        protected void afterExecute(Runnable runnable, Throwable throwable) {
+            finishedTasks.countDown();
+        }
+    }
+
     @Test
     void nodeFailureFailsFastCancelsPendingInterruptsRunningAndRecordsFailure() throws Exception {
         ExecutorService executor = daemonPool(3);
@@ -109,6 +163,53 @@ class DagFailFastCancelTest {
                     "RUNNING node thread must receive an interrupt");
             assertEquals(0, pending.calls.get(), "PENDING node must never be dispatched");
             assertThrows(IllegalStateException.class, () -> result.output("running", String.class));
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void failFastIsImmediateWhenRunningNodeIgnoresInterruptAndDiscardsLateOutcomes() throws Exception {
+        TrackingExecutor executor = new TrackingExecutor(3, 3);
+        try {
+            CountDownLatch allStarted = new CountDownLatch(2);
+            StubbornOperator lateReturn = new StubbornOperator(
+                    allStarted, StubbornOperator.LateOutcome.RETURN);
+            StubbornOperator lateThrow = new StubbornOperator(
+                    allStarted, StubbornOperator.LateOutcome.THROW);
+            FailingOperator failing = new FailingOperator(allStarted);
+
+            Node failingNode = Node.builder().id("failing").operator(failing).build();
+            Node returnNode = Node.builder().id("lateReturn").operator(lateReturn).build();
+            Node throwNode = Node.builder().id("lateThrow").operator(lateThrow).build();
+            Dag dag = Dag.builder().nodes(failingNode, returnNode, throwNode).build();
+
+            ExecutionHandle handle = DagEngine.builder().executor(executor).build().execute(dag);
+            ExecutionResult result = handle.future().get(5, TimeUnit.SECONDS);
+
+            assertEquals(Status.FAILED, handle.status());
+            assertEquals(Status.FAILED, result.status());
+            assertEquals(Status.FAILED, result.nodeStatus("failing"));
+            assertEquals(Status.CANCELLED, result.nodeStatus("lateReturn"));
+            assertEquals(Status.CANCELLED, result.nodeStatus("lateThrow"));
+            assertEquals(Optional.of("failing"), result.failedNodeId());
+            assertSame(failing.failure, result.failure().orElseThrow());
+            assertTrue(lateReturn.interrupted.await(5, TimeUnit.SECONDS));
+            assertTrue(lateThrow.interrupted.await(5, TimeUnit.SECONDS));
+
+            lateReturn.release.countDown();
+            lateThrow.release.countDown();
+            assertTrue(executor.finishedTasks.await(5, TimeUnit.SECONDS),
+                    "both running node tasks must finish after release");
+
+            assertEquals(Status.FAILED, handle.status());
+            assertEquals(Status.FAILED, result.status());
+            assertEquals(Status.CANCELLED, result.nodeStatus("lateReturn"));
+            assertEquals(Status.CANCELLED, result.nodeStatus("lateThrow"));
+            assertEquals(Optional.of("failing"), result.failedNodeId());
+            assertSame(failing.failure, result.failure().orElseThrow());
+            assertThrows(IllegalStateException.class, () -> result.output("lateReturn", String.class));
+            assertThrows(IllegalStateException.class, () -> result.output("lateThrow", String.class));
         } finally {
             executor.shutdownNow();
         }
