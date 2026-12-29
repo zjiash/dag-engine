@@ -147,6 +147,30 @@ class DagValidationTest {
     }
 
     @Test
+    void maxParallelismIsOptionalAndPreservedByBuild() {
+        Node a = node("a");
+
+        Dag unlimited = Dag.builder().node(a).build();
+        Dag limited = Dag.builder().node(a).maxParallelism(3).build();
+
+        assertTrue(unlimited.maxParallelism().isEmpty());
+        assertEquals(3, limited.maxParallelism().getAsInt());
+    }
+
+    @Test
+    void nonPositiveMaxParallelismIsRejected() {
+        Node a = node("a");
+
+        DagValidationException zero = assertThrows(DagValidationException.class,
+                () -> Dag.builder().node(a).maxParallelism(0).build());
+        DagValidationException negative = assertThrows(DagValidationException.class,
+                () -> Dag.builder().node(a).maxParallelism(-2).build());
+
+        assertTrue(zero.getMessage().contains("maxParallelism"), zero.getMessage());
+        assertTrue(negative.getMessage().contains("maxParallelism"), negative.getMessage());
+    }
+
+    @Test
     void builtDagIsImmutableAndUnaffectedByLaterBuilderChanges() throws Exception {
         Node a = node("a");
         Node b = node("b");

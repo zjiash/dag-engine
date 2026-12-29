@@ -9,6 +9,7 @@ import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.OptionalInt;
 import java.util.Set;
 
 /**
@@ -24,13 +25,15 @@ public final class Dag {
     private final List<Edge> edges;
     private final Map<String, Method> executeMethods;
     private final List<Node> topologicalOrder;
+    private final Integer maxParallelism;
 
     private Dag(List<Node> nodes, List<Edge> edges, Map<String, Method> executeMethods,
-                List<Node> topologicalOrder) {
+                List<Node> topologicalOrder, Integer maxParallelism) {
         this.nodes = Collections.unmodifiableList(new ArrayList<>(nodes));
         this.edges = Collections.unmodifiableList(new ArrayList<>(edges));
         this.executeMethods = Collections.unmodifiableMap(new LinkedHashMap<>(executeMethods));
         this.topologicalOrder = Collections.unmodifiableList(new ArrayList<>(topologicalOrder));
+        this.maxParallelism = maxParallelism;
     }
 
     public static Builder builder() {
@@ -43,6 +46,14 @@ public final class Dag {
 
     public List<Edge> edges() {
         return edges;
+    }
+
+    /**
+     * Maximum number of nodes allowed to be RUNNING at the same time within one execution, or
+     * empty when no explicit limit was configured.
+     */
+    public OptionalInt maxParallelism() {
+        return maxParallelism == null ? OptionalInt.empty() : OptionalInt.of(maxParallelism);
     }
 
     Method executeMethod(String nodeId) {
@@ -125,8 +136,14 @@ public final class Dag {
     public static final class Builder {
         private final List<Node> nodes = new ArrayList<>();
         private final List<Edge> edges = new ArrayList<>();
+        private Integer maxParallelism;
 
         private Builder() {
+        }
+
+        public Builder maxParallelism(int maxParallelism) {
+            this.maxParallelism = maxParallelism;
+            return this;
         }
 
         public Builder node(Node node) {
@@ -150,6 +167,10 @@ public final class Dag {
         }
 
         public Dag build() {
+            if (maxParallelism != null && maxParallelism < 1) {
+                throw new DagValidationException(
+                        "maxParallelism must be at least 1, was " + maxParallelism);
+            }
             if (nodes.isEmpty()) {
                 throw new DagValidationException("Dag must contain at least one node");
             }
@@ -208,7 +229,7 @@ public final class Dag {
                 throw new DagValidationException(
                         "Cycle detected in Dag involving node(s): " + String.join(", ", cyclic));
             }
-            return new Dag(nodes, edges, executeMethods, order);
+            return new Dag(nodes, edges, executeMethods, order, maxParallelism);
         }
     }
 }
