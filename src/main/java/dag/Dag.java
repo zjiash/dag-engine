@@ -1,6 +1,12 @@
 package dag;
 
+import java.lang.reflect.Array;
+import java.lang.reflect.GenericArrayType;
 import java.lang.reflect.Method;
+import java.lang.reflect.ParameterizedType;
+import java.lang.reflect.Type;
+import java.lang.reflect.TypeVariable;
+import java.lang.reflect.WildcardType;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -86,6 +92,80 @@ public final class Dag {
         }
         found.trySetAccessible();
         return found;
+    }
+
+    private static boolean isOutputAssignableToParameter(Type outputType, Type parameterType) {
+        Class<?> outputRaw = rawClass(outputType);
+        Class<?> parameterRaw = rawClass(parameterType);
+        if (outputRaw == null || parameterRaw == null || !parameterRaw.isAssignableFrom(outputRaw)) {
+            return false;
+        }
+        if (outputType instanceof ParameterizedType output
+                && parameterType instanceof ParameterizedType parameter) {
+            Type[] outputArguments = output.getActualTypeArguments();
+            Type[] parameterArguments = parameter.getActualTypeArguments();
+            if (outputArguments.length != parameterArguments.length) {
+                return false;
+            }
+            for (int i = 0; i < outputArguments.length; i++) {
+                if (!hasSameTypeArgument(outputArguments[i], parameterArguments[i])) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return !(outputType instanceof ParameterizedType)
+                && !(parameterType instanceof ParameterizedType);
+    }
+
+    private static boolean hasSameTypeArgument(Type left, Type right) {
+        if (left instanceof ParameterizedType leftParameterized
+                && right instanceof ParameterizedType rightParameterized) {
+            if (rawClass(leftParameterized) != rawClass(rightParameterized)) {
+                return false;
+            }
+            Type[] leftArguments = leftParameterized.getActualTypeArguments();
+            Type[] rightArguments = rightParameterized.getActualTypeArguments();
+            if (leftArguments.length != rightArguments.length) {
+                return false;
+            }
+            for (int i = 0; i < leftArguments.length; i++) {
+                if (!hasSameTypeArgument(leftArguments[i], rightArguments[i])) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if (left instanceof GenericArrayType leftArray
+                && right instanceof GenericArrayType rightArray) {
+            return hasSameTypeArgument(leftArray.getGenericComponentType(),
+                    rightArray.getGenericComponentType());
+        }
+        if (left instanceof Class<?> leftClass && right instanceof Class<?> rightClass) {
+            return leftClass == rightClass;
+        }
+        return left.equals(right);
+    }
+
+    private static Class<?> rawClass(Type type) {
+        if (type instanceof Class<?> clazz) {
+            return clazz;
+        }
+        if (type instanceof ParameterizedType parameterized
+                && parameterized.getRawType() instanceof Class<?> raw) {
+            return raw;
+        }
+        if (type instanceof GenericArrayType array) {
+            Class<?> component = rawClass(array.getGenericComponentType());
+            return component == null ? null : Array.newInstance(component, 0).getClass();
+        }
+        if (type instanceof WildcardType wildcard && wildcard.getUpperBounds().length > 0) {
+            return rawClass(wildcard.getUpperBounds()[0]);
+        }
+        if (type instanceof TypeVariable<?> variable && variable.getBounds().length > 0) {
+            return rawClass(variable.getBounds()[0]);
+        }
+        return null;
     }
 
     private static List<Node> topologicalOrder(List<Node> nodes, List<Edge> edges) {
@@ -208,6 +288,58 @@ public final class Dag {
                 throw new DagValidationException(
                         "Cycle detected in Dag involving node(s): " + String.join(", ", cyclic));
             }
+
+            Map<String, List<Edge>> incomingByNode = new LinkedHashMap<>();
+            for (Node node : nodes) {
+                incomingByNode.put(node.id(), new ArrayList<>());
+            }
+            for (Edge edge : edges) {
+                incomingByNode.get(edge.to().id()).add(edge);
+            }
+            for (Node node : nodes) {
+                Method method = executeMethods.get(node.id());
+                if (method.getReturnType() == void.class) {
+                    for (Edge edge : edges) {
+                        if (edge.from().id().equals(node.id())) {
+                            throw new DagValidationException("Node '" + node.id()
+                                    + "': @OpExecute method '" + method.getName()
+                                    + "' returns void and must not have outgoing edges (found edge '"
+                                    + edge.from().id() + "' -> '" + edge.to().id() + "')");
+                        }
+                    }
+                }
+            }
+            for (Node node : nodes) {
+                Method method = executeMethods.get(node.id());
+                int parameterCount = method.getParameterCount();
+                int incomingCount = incomingByNode.get(node.id()).size();
+                if (incomingCount != parameterCount) {
+                    throw new DagValidationException("Node '" + node.id() + "': @OpExecute method '"
+                            + method.getName() + "' declares " + parameterCount
+                            + " parameter(s) but node has " + incomingCount + " incoming edge(s)");
+                }
+            }
+            for (Node node : nodes) {
+                Method method = executeMethods.get(node.id());
+                List<Edge> incoming = incomingByNode.get(node.id());
+                Type[] parameterTypes = method.getGenericParameterTypes();
+                for (int index = 0; index < incoming.size(); index++) {
+                    Edge edge = incoming.get(index);
+                    Method producer = executeMethods.get(edge.from().id());
+                    Type outputType = producer.getGenericReturnType();
+                    Type parameterType = parameterTypes[index];
+                    if (!isOutputAssignableToParameter(outputType, parameterType)) {
+                        throw new DagValidationException("Edge '" + edge.from().id() + "' -> '"
+                                + node.id() + "': output type '" + outputType.getTypeName()
+                                + "' of node '" + edge.from().id() + "' @OpExecute method '"
+                                + producer.getName() + "' is not assignable to parameter type '"
+                                + parameterType.getTypeName() + "' at position " + index
+                                + " of node '" + node.id() + "' @OpExecute method '"
+                                + method.getName() + "'");
+                    }
+                }
+            }
+
             return new Dag(nodes, edges, executeMethods, order);
         }
     }
