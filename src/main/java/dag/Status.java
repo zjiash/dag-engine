@@ -6,5 +6,7 @@ package dag;
 public enum Status {
     PENDING,
     RUNNING,
-    SUCCEEDED
+    SUCCEEDED,
+    FAILED,
+    CANCELLED
 }

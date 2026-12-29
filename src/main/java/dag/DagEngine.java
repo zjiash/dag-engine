@@ -9,7 +9,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.OptionalInt;
-import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -75,12 +74,13 @@ public final class DagEngine {
         private final Map<String, List<Edge>> incomingEdges = new LinkedHashMap<>();
         private final Map<String, List<Edge>> outgoingEdges = new LinkedHashMap<>();
         private final Map<String, Integer> remainingPredecessors = new LinkedHashMap<>();
+        private final Map<String, Thread> runningThreads = new LinkedHashMap<>();
         private final Deque<Node> ready = new ArrayDeque<>();
         private final Integer maxParallelism;
 
         private int running;
         private int succeededCount;
-        private boolean failed;
+        private boolean terminal;
         private boolean dispatching;
 
         private Execution(Dag dag, ExecutorService executor) {
@@ -117,13 +117,14 @@ public final class DagEngine {
         }
 
         private void dispatch() {
+            Completion completion = null;
             synchronized (lock) {
                 if (dispatching) {
                     return;
                 }
                 dispatching = true;
                 try {
-                    while (!failed) {
+                    while (!terminal) {
                         if (maxParallelism != null && running >= maxParallelism) {
                             break;
                         }
@@ -136,21 +137,28 @@ public final class DagEngine {
                         try {
                             executor.execute(() -> runNode(next));
                         } catch (RuntimeException rejection) {
-                            nodeFailed(next, rejection);
+                            nodeStatuses.put(next.id(), Status.FAILED);
+                            running--;
+                            completion = finishLocked(Status.FAILED, next.id(), rejection);
+                            break;
                         }
                     }
                 } finally {
                     dispatching = false;
                 }
             }
+            if (completion != null) {
+                publish(completion);
+            }
         }
 
         private void runNode(Node node) {
             List<Object> args = new ArrayList<>();
             synchronized (lock) {
-                if (failed) {
+                if (terminal || nodeStatuses.get(node.id()) != Status.RUNNING) {
                     return;
                 }
+                runningThreads.put(node.id(), Thread.currentThread());
                 for (Edge edge : incomingEdges.get(node.id())) {
                     args.add(outputs.get(edge.from().id()));
                 }
@@ -166,15 +174,16 @@ public final class DagEngine {
         }
 
         private void nodeSucceeded(Node node, Object output) {
-            ExecutionResult completed = null;
+            Completion completion = null;
             synchronized (lock) {
-                if (failed) {
+                if (terminal || nodeStatuses.get(node.id()) != Status.RUNNING) {
                     return;
                 }
                 nodeStatuses.put(node.id(), Status.SUCCEEDED);
                 outputs.put(node.id(), output);
                 running--;
                 succeededCount++;
+                runningThreads.remove(node.id());
                 for (Edge edge : outgoingEdges.get(node.id())) {
                     String successorId = edge.to().id();
                     int remaining = remainingPredecessors.merge(successorId, -1, Integer::sum);
@@ -183,43 +192,83 @@ public final class DagEngine {
                     }
                 }
                 if (succeededCount == nodesById.size()) {
-                    completed = new ExecutionResult(Status.SUCCEEDED, nodeStatuses, outputs);
+                    completion = finishLocked(Status.SUCCEEDED, null, null);
                 }
             }
-            if (completed != null) {
-                handle.setStatus(Status.SUCCEEDED);
-                handle.future().complete(completed);
+            if (completion != null) {
+                publish(completion);
             } else {
                 dispatch();
             }
         }
 
         private void nodeFailed(Node node, Throwable failure) {
-            boolean firstFailure;
+            Completion completion;
             synchronized (lock) {
-                firstFailure = !failed;
-                failed = true;
+                if (terminal || nodeStatuses.get(node.id()) != Status.RUNNING) {
+                    return;
+                }
+                nodeStatuses.put(node.id(), Status.FAILED);
+                running--;
+                runningThreads.remove(node.id());
+                completion = finishLocked(Status.FAILED, node.id(), failure);
             }
-            if (firstFailure) {
-                handle.future().completeExceptionally(failure);
-            }
+            publish(completion);
         }
 
-        private Object invoke(Node node, List<Object> args) {
+        private Completion finishLocked(Status finalStatus, String failedNodeId, Throwable failure) {
+            terminal = true;
+            List<Thread> threadsToInterrupt = new ArrayList<>();
+            for (Map.Entry<String, Status> entry : nodeStatuses.entrySet()) {
+                Status nodeStatus = entry.getValue();
+                if (nodeStatus == Status.PENDING
+                        || (nodeStatus == Status.RUNNING && !entry.getKey().equals(failedNodeId))) {
+                    entry.setValue(Status.CANCELLED);
+                }
+            }
+            for (Map.Entry<String, Thread> entry : runningThreads.entrySet()) {
+                Thread thread = entry.getValue();
+                if (thread != null && !entry.getKey().equals(failedNodeId)) {
+                    threadsToInterrupt.add(thread);
+                }
+            }
+            runningThreads.clear();
+            ready.clear();
+            ExecutionResult result = new ExecutionResult(
+                    finalStatus, nodeStatuses, outputs, failedNodeId, failure);
+            return new Completion(finalStatus, result, threadsToInterrupt);
+        }
+
+        private void publish(Completion completion) {
+            for (Thread thread : completion.threadsToInterrupt) {
+                if (thread != Thread.currentThread()) {
+                    thread.interrupt();
+                }
+            }
+            handle.setStatus(completion.status);
+            handle.future().complete(completion.result);
+        }
+
+        private Object invoke(Node node, List<Object> args) throws Throwable {
             try {
                 return dag.executeMethod(node.id()).invoke(node.operator(), args.toArray());
             } catch (IllegalAccessException e) {
                 throw new IllegalStateException(
                         "Cannot access @OpExecute method for node '" + node.id() + "'", e);
             } catch (InvocationTargetException e) {
-                Throwable cause = e.getCause();
-                if (cause instanceof RuntimeException runtime) {
-                    throw runtime;
-                }
-                if (cause instanceof Error error) {
-                    throw error;
-                }
-                throw new CompletionException(cause);
+                throw e.getCause();
+            }
+        }
+
+        private static final class Completion {
+            private final Status status;
+            private final ExecutionResult result;
+            private final List<Thread> threadsToInterrupt;
+
+            private Completion(Status status, ExecutionResult result, List<Thread> threadsToInterrupt) {
+                this.status = status;
+                this.result = result;
+                this.threadsToInterrupt = threadsToInterrupt;
             }
         }
     }
