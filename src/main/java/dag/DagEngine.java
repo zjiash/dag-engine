@@ -1,14 +1,17 @@
 package dag;
 
 import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.OptionalInt;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -91,6 +94,7 @@ public final class DagEngine implements AutoCloseable {
         private final Object lock = new Object();
         private final Map<String, Status> nodeStatuses = new LinkedHashMap<>();
         private final Map<String, Object> outputs = new LinkedHashMap<>();
+        private final Set<String> fallbackNodes = new LinkedHashSet<>();
         private final Map<String, Node> nodesById = new LinkedHashMap<>();
         private final Map<String, List<Edge>> incomingEdges = new LinkedHashMap<>();
         private final Map<String, List<Edge>> outgoingEdges = new LinkedHashMap<>();
@@ -197,16 +201,33 @@ public final class DagEngine implements AutoCloseable {
                 }
             }
             Object output;
+            boolean usedFallback = false;
             try {
-                output = invoke(node, args);
-            } catch (Throwable failure) {
-                nodeFailed(node, failure);
-                return;
+                output = invoke(node, dag.executeMethod(node.id()), args);
+            } catch (Throwable primaryFailure) {
+                Method fallback = dag.fallbackMethod(node.id());
+                if (fallback == null || !isActive(node)) {
+                    nodeFailed(node, primaryFailure, false);
+                    return;
+                }
+                usedFallback = true;
+                try {
+                    output = invoke(node, fallback, args);
+                } catch (Throwable fallbackFailure) {
+                    nodeFailed(node, fallbackFailure, true);
+                    return;
+                }
             }
-            nodeSucceeded(node, output);
+            nodeSucceeded(node, output, usedFallback);
         }
 
-        private void nodeSucceeded(Node node, Object output) {
+        private boolean isActive(Node node) {
+            synchronized (lock) {
+                return !terminal && nodeStatuses.get(node.id()) == Status.RUNNING;
+            }
+        }
+
+        private void nodeSucceeded(Node node, Object output, boolean usedFallback) {
             Completion completion = null;
             synchronized (lock) {
                 if (terminal || nodeStatuses.get(node.id()) != Status.RUNNING) {
@@ -214,6 +235,9 @@ public final class DagEngine implements AutoCloseable {
                 }
                 nodeStatuses.put(node.id(), Status.SUCCEEDED);
                 outputs.put(node.id(), output);
+                if (usedFallback) {
+                    fallbackNodes.add(node.id());
+                }
                 running--;
                 succeededCount++;
                 runningThreads.remove(node.id());
@@ -235,13 +259,16 @@ public final class DagEngine implements AutoCloseable {
             }
         }
 
-        private void nodeFailed(Node node, Throwable failure) {
+        private void nodeFailed(Node node, Throwable failure, boolean usedFallback) {
             Completion completion;
             synchronized (lock) {
                 if (terminal || nodeStatuses.get(node.id()) != Status.RUNNING) {
                     return;
                 }
                 nodeStatuses.put(node.id(), Status.FAILED);
+                if (usedFallback) {
+                    fallbackNodes.add(node.id());
+                }
                 running--;
                 runningThreads.remove(node.id());
                 completion = finishLocked(Status.FAILED, node.id(), failure);
@@ -268,7 +295,8 @@ public final class DagEngine implements AutoCloseable {
             runningThreads.clear();
             ready.clear();
             ExecutionResult result = new ExecutionResult(
-                    executionId, finalStatus, nodeStatuses, outputs, failedNodeId, failure);
+                    executionId, finalStatus, nodeStatuses, outputs, fallbackNodes,
+                    failedNodeId, failure);
             return new Completion(finalStatus, result, threadsToInterrupt);
         }
 
@@ -282,12 +310,12 @@ public final class DagEngine implements AutoCloseable {
             handle.future().complete(completion.result);
         }
 
-        private Object invoke(Node node, List<Object> args) throws Throwable {
+        private Object invoke(Node node, Method method, List<Object> args) throws Throwable {
             try {
-                return dag.executeMethod(node.id()).invoke(node.operator(), args.toArray());
+                return method.invoke(node.operator(), args.toArray());
             } catch (IllegalAccessException e) {
-                throw new IllegalStateException(
-                        "Cannot access @OpExecute method for node '" + node.id() + "'", e);
+                throw new IllegalStateException("Cannot access method '" + method.getName()
+                        + "' for node '" + node.id() + "'", e);
             } catch (InvocationTargetException e) {
                 throw e.getCause();
             }

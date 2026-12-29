@@ -2,8 +2,10 @@ package dag;
 
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * Result of a finished execution: final status, per-node statuses and node outputs.
@@ -14,15 +16,18 @@ public final class ExecutionResult {
     private final Status status;
     private final Map<String, Status> nodeStatuses;
     private final Map<String, Object> outputs;
+    private final Set<String> fallbackNodes;
     private final String failedNodeId;
     private final Throwable failure;
 
     ExecutionResult(String executionId, Status status, Map<String, Status> nodeStatuses,
-                    Map<String, Object> outputs, String failedNodeId, Throwable failure) {
+                    Map<String, Object> outputs, Set<String> fallbackNodes,
+                    String failedNodeId, Throwable failure) {
         this.executionId = executionId;
         this.status = status;
         this.nodeStatuses = Collections.unmodifiableMap(new LinkedHashMap<>(nodeStatuses));
         this.outputs = Collections.unmodifiableMap(new LinkedHashMap<>(outputs));
+        this.fallbackNodes = Collections.unmodifiableSet(new LinkedHashSet<>(fallbackNodes));
         this.failedNodeId = failedNodeId;
         this.failure = failure;
     }
@@ -63,6 +68,16 @@ public final class ExecutionResult {
 
     public Map<String, Status> nodeStatuses() {
         return nodeStatuses;
+    }
+
+    /**
+     * Whether the node with the given ID used its {@link OpFallback} method during this execution.
+     */
+    public boolean usedFallback(String nodeId) {
+        if (!nodeStatuses.containsKey(nodeId)) {
+            throw new IllegalArgumentException("Unknown node: '" + nodeId + "'");
+        }
+        return fallbackNodes.contains(nodeId);
     }
 
     /**
