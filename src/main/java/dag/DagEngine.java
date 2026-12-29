@@ -15,10 +15,11 @@ import java.util.OptionalInt;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -28,10 +29,14 @@ import java.util.function.Consumer;
  * Executes {@link Dag} definitions asynchronously on a worker pool.
  *
  * <p>When built without an explicit {@link ExecutorService}, the engine owns a bounded pool sized
- * to the number of available processors. {@link #close()} shuts down only an engine-owned pool; an
+ * to the number of available processors, backed by a bounded task queue of
+ * {@value #DEFAULT_TASK_QUEUE_CAPACITY} entries. A submission rejected by a saturated executor
+ * fails the node and triggers fail-fast. {@link #close()} shuts down only an engine-owned pool; an
  * executor supplied by the caller is left untouched.
  */
 public final class DagEngine implements AutoCloseable {
+
+    static final int DEFAULT_TASK_QUEUE_CAPACITY = 1024;
 
     private final ExecutorService executor;
     private final boolean ownsExecutor;
@@ -124,14 +129,20 @@ public final class DagEngine implements AutoCloseable {
         }
 
         private static ExecutorService defaultExecutor() {
+            int threads = Math.max(1, Runtime.getRuntime().availableProcessors());
             AtomicInteger threadCount = new AtomicInteger();
-            return Executors.newFixedThreadPool(
-                    Math.max(1, Runtime.getRuntime().availableProcessors()),
+            return new ThreadPoolExecutor(
+                    threads,
+                    threads,
+                    0L,
+                    TimeUnit.MILLISECONDS,
+                    new LinkedBlockingQueue<>(DEFAULT_TASK_QUEUE_CAPACITY),
                     runnable -> {
                         Thread thread = new Thread(runnable, "dag-engine-" + threadCount.incrementAndGet());
                         thread.setDaemon(true);
                         return thread;
-                    });
+                    },
+                    new ThreadPoolExecutor.AbortPolicy());
         }
     }
 
