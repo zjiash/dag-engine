@@ -17,13 +17,30 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Executes {@link Dag} definitions asynchronously on a worker pool.
+ *
+ * <p>When built without an explicit {@link ExecutorService}, the engine owns a bounded pool sized
+ * to the number of available processors. {@link #close()} shuts down only an engine-owned pool; an
+ * executor supplied by the caller is left untouched.
  */
-public final class DagEngine {
+public final class DagEngine implements AutoCloseable {
 
     private final ExecutorService executor;
+    private final boolean ownsExecutor;
 
-    private DagEngine(ExecutorService executor) {
+    private DagEngine(ExecutorService executor, boolean ownsExecutor) {
         this.executor = executor;
+        this.ownsExecutor = ownsExecutor;
+    }
+
+    /**
+     * Shuts down the engine's self-created executor, if any. An executor provided by the caller is
+     * not shut down.
+     */
+    @Override
+    public void close() {
+        if (ownsExecutor) {
+            executor.shutdown();
+        }
     }
 
     public static Builder builder() {
@@ -48,8 +65,10 @@ public final class DagEngine {
         }
 
         public DagEngine build() {
-            ExecutorService resolved = executor != null ? executor : defaultExecutor();
-            return new DagEngine(resolved);
+            if (executor != null) {
+                return new DagEngine(executor, false);
+            }
+            return new DagEngine(defaultExecutor(), true);
         }
 
         private static ExecutorService defaultExecutor() {
