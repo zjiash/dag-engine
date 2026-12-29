@@ -123,7 +123,7 @@ class DagEngineExecutorTest {
     @Test
     void defaultExecutorFailsFastWhenDagExceedsBoundedQueue() throws Exception {
         // Deliberately larger than the default worker count + bounded queue capacity (1024).
-        int nodes = 2048;
+        int nodes = 4096;
         Dag.Builder builder = Dag.builder();
         for (int i = 0; i < nodes; i++) {
             builder.node(Node.builder().id("n" + i).operator(new ConstantOperator()).build());

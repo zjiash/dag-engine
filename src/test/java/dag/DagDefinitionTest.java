@@ -39,4 +39,15 @@ class DagDefinitionTest {
         assertEquals(Optional.of("orders"), dag.id());
         assertEquals(Optional.of("Order processing"), dag.name());
     }
+
+    @Test
+    void dagIdAndNameAreIndependent() {
+        Dag withIdOnly = Dag.builder().id("only-id").node(node()).build();
+        assertEquals(Optional.of("only-id"), withIdOnly.id());
+        assertTrue(withIdOnly.name().isEmpty());
+
+        Dag withNameOnly = Dag.builder().name("Only name").node(node()).build();
+        assertTrue(withNameOnly.id().isEmpty());
+        assertEquals(Optional.of("Only name"), withNameOnly.name());
+    }
 }

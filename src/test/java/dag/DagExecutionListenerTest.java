@@ -16,6 +16,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -1025,6 +1026,223 @@ class DagExecutionListenerTest {
             assertEquals(Status.SUCCEEDED, result.status());
             assertEquals("fallback-value", result.output("node", String.class));
             assertEquals(List.of("event:node", "fallback"), order);
+        }
+    }
+
+    static class RecordingEventsListener implements ExecutionListener {
+        final List<String> events;
+
+        RecordingEventsListener(List<String> events) {
+            this.events = events;
+        }
+
+        @Override
+        public void workflowStarted(String executionId) {
+            events.add("workflowStarted");
+        }
+
+        @Override
+        public void nodeStarted(String executionId, String nodeId) {
+            events.add("nodeStarted:" + nodeId);
+        }
+
+        @Override
+        public void nodeSucceeded(String executionId, String nodeId, Object output) {
+            events.add("nodeSucceeded:" + nodeId);
+        }
+
+        @Override
+        public void nodeFailed(String executionId, String nodeId, Throwable failure) {
+            events.add("nodeFailed:" + nodeId);
+        }
+
+        @Override
+        public void nodeCancelled(String executionId, String nodeId) {
+            events.add("nodeCancelled:" + nodeId);
+        }
+
+        @Override
+        public void nodeFallbackStarted(String executionId, String nodeId, Throwable cause) {
+            events.add("nodeFallbackStarted:" + nodeId);
+        }
+
+        @Override
+        public void workflowFinished(String executionId, ExecutionResult result) {
+            events.add("workflowFinished");
+        }
+    }
+
+    private static void awaitQuietly(CountDownLatch latch) {
+        try {
+            latch.await(5, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private static Thread executeOnCallerThread(DagEngine engine, Dag dag,
+                                                AtomicReference<ExecutionHandle> handleRef,
+                                                CountDownLatch executeReturned) {
+        Thread caller = new Thread(() -> {
+            handleRef.set(engine.execute(dag));
+            executeReturned.countDown();
+        });
+        caller.setDaemon(true);
+        caller.start();
+        return caller;
+    }
+
+    @Test
+    void blockingWorkflowStartedListenerDoesNotBlockExecuteReturning() throws Exception {
+        CountDownLatch listenerEntered = new CountDownLatch(1);
+        CountDownLatch releaseListener = new CountDownLatch(1);
+        AtomicReference<Thread> listenerThread = new AtomicReference<>();
+        AtomicReference<Thread> callerThread = new AtomicReference<>();
+        ExecutionListener blockingListener = new ExecutionListener() {
+            @Override
+            public void workflowStarted(String executionId) {
+                listenerThread.set(Thread.currentThread());
+                listenerEntered.countDown();
+                awaitQuietly(releaseListener);
+            }
+        };
+        Operator operator = new Operator() {
+            @OpExecute
+            public String execute() {
+                return "ok";
+            }
+        };
+        Dag dag = Dag.builder().node(node("node", operator)).build();
+
+        try (DagEngine engine = DagEngine.builder().listener(blockingListener).build()) {
+            AtomicReference<ExecutionHandle> handleRef = new AtomicReference<>();
+            CountDownLatch executeReturned = new CountDownLatch(1);
+            Thread caller = new Thread(() -> {
+                callerThread.set(Thread.currentThread());
+                handleRef.set(engine.execute(dag));
+                executeReturned.countDown();
+            });
+            caller.setDaemon(true);
+            caller.start();
+            try {
+                assertTrue(listenerEntered.await(5, TimeUnit.SECONDS));
+                assertTrue(executeReturned.await(5, TimeUnit.SECONDS),
+                        "execute must return without waiting for a blocking listener");
+                assertFalse(handleRef.get().future().isDone());
+                assertNotEquals(callerThread.get(), listenerThread.get(),
+                        "listener callbacks must not run on the execute() caller thread");
+            } finally {
+                releaseListener.countDown();
+                caller.join(5000);
+            }
+
+            ExecutionResult result = handleRef.get().future().get(5, TimeUnit.SECONDS);
+            assertEquals(Status.SUCCEEDED, result.status());
+            assertEquals("ok", result.output("node", String.class));
+        } finally {
+            releaseListener.countDown();
+        }
+    }
+
+    @Test
+    void cancelFromWorkflowStartedCallbackKeepsEventOrderForEveryListener() throws Exception {
+        List<String> cancellerEvents = Collections.synchronizedList(new ArrayList<>());
+        List<String> observerEvents = Collections.synchronizedList(new ArrayList<>());
+        CountDownLatch handleAvailable = new CountDownLatch(1);
+        AtomicReference<ExecutionHandle> handleRef = new AtomicReference<>();
+        AtomicInteger operatorCalls = new AtomicInteger();
+        Operator operator = new Operator() {
+            @OpExecute
+            public String execute() {
+                operatorCalls.incrementAndGet();
+                return "ok";
+            }
+        };
+        ExecutionListener canceller = new RecordingEventsListener(cancellerEvents) {
+            @Override
+            public void workflowStarted(String executionId) {
+                super.workflowStarted(executionId);
+                awaitQuietly(handleAvailable);
+                handleRef.get().cancel();
+            }
+        };
+        ExecutionListener observer = new RecordingEventsListener(observerEvents);
+        Dag dag = Dag.builder().node(node("node", operator)).build();
+
+        try (DagEngine engine = DagEngine.builder().listeners(canceller, observer).build()) {
+            AtomicReference<ExecutionHandle> executeHandle = new AtomicReference<>();
+            CountDownLatch executeReturned = new CountDownLatch(1);
+            Thread caller = executeOnCallerThread(engine, dag, executeHandle, executeReturned);
+            try {
+                assertTrue(executeReturned.await(5, TimeUnit.SECONDS));
+                handleRef.set(executeHandle.get());
+                handleAvailable.countDown();
+
+                ExecutionResult result = handleRef.get().future().get(5, TimeUnit.SECONDS);
+                List<String> expected = List.of(
+                        "workflowStarted",
+                        "nodeStarted:node",
+                        "nodeCancelled:node",
+                        "workflowFinished");
+                assertEquals(expected, cancellerEvents);
+                assertEquals(expected, observerEvents);
+                assertEquals(Status.CANCELLED, result.status());
+                assertEquals(0, operatorCalls.get(), "cancelled node logic must not run");
+            } finally {
+                handleAvailable.countDown();
+                caller.join(5000);
+            }
+        }
+    }
+
+    @Test
+    void cancelFromNodeStartedCallbackKeepsEventOrderForEveryListener() throws Exception {
+        List<String> cancellerEvents = Collections.synchronizedList(new ArrayList<>());
+        List<String> observerEvents = Collections.synchronizedList(new ArrayList<>());
+        CountDownLatch handleAvailable = new CountDownLatch(1);
+        AtomicReference<ExecutionHandle> handleRef = new AtomicReference<>();
+        AtomicInteger operatorCalls = new AtomicInteger();
+        Operator operator = new Operator() {
+            @OpExecute
+            public String execute() {
+                operatorCalls.incrementAndGet();
+                return "ok";
+            }
+        };
+        ExecutionListener canceller = new RecordingEventsListener(cancellerEvents) {
+            @Override
+            public void nodeStarted(String executionId, String nodeId) {
+                super.nodeStarted(executionId, nodeId);
+                awaitQuietly(handleAvailable);
+                handleRef.get().cancel();
+            }
+        };
+        ExecutionListener observer = new RecordingEventsListener(observerEvents);
+        Dag dag = Dag.builder().node(node("node", operator)).build();
+
+        try (DagEngine engine = DagEngine.builder().listeners(canceller, observer).build()) {
+            AtomicReference<ExecutionHandle> executeHandle = new AtomicReference<>();
+            CountDownLatch executeReturned = new CountDownLatch(1);
+            Thread caller = executeOnCallerThread(engine, dag, executeHandle, executeReturned);
+            try {
+                assertTrue(executeReturned.await(5, TimeUnit.SECONDS));
+                handleRef.set(executeHandle.get());
+                handleAvailable.countDown();
+
+                ExecutionResult result = handleRef.get().future().get(5, TimeUnit.SECONDS);
+                List<String> expected = List.of(
+                        "workflowStarted",
+                        "nodeStarted:node",
+                        "nodeCancelled:node",
+                        "workflowFinished");
+                assertEquals(expected, cancellerEvents);
+                assertEquals(expected, observerEvents);
+                assertEquals(Status.CANCELLED, result.status());
+                assertEquals(0, operatorCalls.get(), "cancelled node logic must not run");
+            } finally {
+                handleAvailable.countDown();
+                caller.join(5000);
+            }
         }
     }
 
