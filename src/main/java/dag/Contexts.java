@@ -13,9 +13,12 @@ import java.util.Objects;
  */
 public final class Contexts {
 
+    // Newly created threads must not inherit a context implicitly: the engine installs it
+    // explicitly around operator invocations. TTL's default copier is kept intact so user code
+    // wrapping its own executors with TTL can still transmit the context.
     private static final TransmittableThreadLocal<Context> CURRENT = new TransmittableThreadLocal<>() {
         @Override
-        public Context copy(Context parentValue) {
+        protected Context childValue(Context parentValue) {
             return null;
         }
     };
@@ -37,7 +40,7 @@ public final class Contexts {
      * @throws IllegalStateException when no context is visible on the current thread or the
      *         visible context is not an instance of {@code type}
      */
-    public static <T extends Context> T current(Class<T> type) {
+    public static <T> T current(Class<T> type) {
         Objects.requireNonNull(type, "type must not be null");
         Context context = CURRENT.get();
         if (context == null) {

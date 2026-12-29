@@ -2,14 +2,19 @@ package dag;
 
 import org.junit.jupiter.api.Test;
 
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -107,10 +112,72 @@ class DagContextTest {
 
         @OpFallback
         public String fallback(String input) {
+            OrderContext context = readContextFromHelper();
+            return input + ":" + context.note.get();
+        }
+
+        private OrderContext readContextFromHelper() {
             fallbackSeen.set(Contexts.current());
             OrderContext context = Contexts.current(OrderContext.class);
             fallbackTyped.set(context);
-            return input + ":" + context.note.get();
+            return context;
+        }
+    }
+
+    static class BarrierContextOperator implements Operator {
+        final CyclicBarrier barrier;
+        final AtomicReference<Context> seen = new AtomicReference<>();
+        final AtomicReference<OrderContext> typed = new AtomicReference<>();
+        final AtomicReference<String> threadName = new AtomicReference<>();
+
+        BarrierContextOperator(CyclicBarrier barrier) {
+            this.barrier = barrier;
+        }
+
+        @OpExecute
+        public String execute() throws Exception {
+            barrier.await(5, TimeUnit.SECONDS);
+            threadName.set(Thread.currentThread().getName());
+            seen.set(Contexts.current());
+            typed.set(Contexts.current(OrderContext.class));
+            return typed.get().orderId;
+        }
+    }
+
+    static class BlockingContextOperator implements Operator {
+        final CountDownLatch entered;
+        final CountDownLatch release;
+        final AtomicReference<Context> seen = new AtomicReference<>();
+        final AtomicReference<OrderContext> typed = new AtomicReference<>();
+        final AtomicReference<String> threadName = new AtomicReference<>();
+
+        BlockingContextOperator(CountDownLatch entered, CountDownLatch release) {
+            this.entered = entered;
+            this.release = release;
+        }
+
+        @OpExecute
+        public String execute() throws InterruptedException {
+            threadName.set(Thread.currentThread().getName());
+            seen.set(Contexts.current());
+            typed.set(Contexts.current(OrderContext.class));
+            entered.countDown();
+            release.await();
+            return typed.get().orderId;
+        }
+    }
+
+    static class WrongContextTypeOperator implements Operator {
+        final AtomicBoolean otherContextTypeRejected = new AtomicBoolean();
+
+        @OpExecute
+        public String execute() {
+            try {
+                Contexts.current(OtherContext.class);
+            } catch (IllegalStateException e) {
+                otherContextTypeRejected.set(true);
+            }
+            return Contexts.current(String.class).toString();
         }
     }
 
@@ -230,6 +297,137 @@ class DagContextTest {
         } finally {
             engine.close();
             pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void contextsAreIsolatedBetweenConcurrentExecutionsOnSharedPool() throws Exception {
+        ExecutorService pool = namedPool("context-pool", 2);
+        DagEngine engine = DagEngine.builder().executor(pool).build();
+        try {
+            CyclicBarrier bothExecutionsRunning = new CyclicBarrier(2);
+            BarrierContextOperator opA = new BarrierContextOperator(bothExecutionsRunning);
+            BarrierContextOperator opB = new BarrierContextOperator(bothExecutionsRunning);
+            Dag dagA = Dag.builder().node(Node.builder().id("a").operator(opA).build()).build();
+            Dag dagB = Dag.builder().node(Node.builder().id("b").operator(opB).build()).build();
+            OrderContext contextA = new OrderContext("A");
+            OrderContext contextB = new OrderContext("B");
+
+            ExecutionHandle handleA = engine.execute(dagA, contextA);
+            ExecutionHandle handleB = engine.execute(dagB, contextB);
+            ExecutionResult resultA = handleA.await();
+            ExecutionResult resultB = handleB.await();
+
+            assertEquals(Status.SUCCEEDED, resultA.status());
+            assertEquals(Status.SUCCEEDED, resultB.status());
+            assertEquals("A", resultA.output("a", String.class));
+            assertEquals("B", resultB.output("b", String.class));
+            assertNotEquals(opA.threadName.get(), opB.threadName.get());
+            assertSame(contextA, opA.seen.get());
+            assertSame(contextA, opA.typed.get());
+            assertSame(contextB, opB.seen.get());
+            assertSame(contextB, opB.typed.get());
+        } finally {
+            engine.close();
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void contextIsOnlyVisibleWhileOperatorRunsOnItsWorkerThread() throws Exception {
+        ExecutorService pool = namedPool("context-pool", 1);
+        DagEngine engine = DagEngine.builder().executor(pool).build();
+        try {
+            CountDownLatch entered = new CountDownLatch(1);
+            CountDownLatch release = new CountDownLatch(1);
+            BlockingContextOperator operator = new BlockingContextOperator(entered, release);
+            Dag dag = Dag.builder()
+                    .node(Node.builder().id("blocking").operator(operator).build())
+                    .build();
+            OrderContext context = new OrderContext("order-1");
+
+            ExecutionHandle handle = engine.execute(dag, context);
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            assertNull(Contexts.current(), "context must not be visible on the caller thread");
+            assertThrows(IllegalStateException.class, () -> Contexts.current(OrderContext.class));
+            release.countDown();
+
+            ExecutionResult result = handle.await();
+            assertEquals(Status.SUCCEEDED, result.status());
+            assertEquals("order-1", result.output("blocking", String.class));
+            assertSame(context, operator.seen.get());
+            assertSame(context, operator.typed.get());
+            assertNull(Contexts.current(), "context must not be visible on the caller thread");
+
+            AtomicReference<String> probeThread = new AtomicReference<>();
+            AtomicReference<Context> probeContext = new AtomicReference<>();
+            AtomicReference<IllegalStateException> probeTypedFailure = new AtomicReference<>();
+            Future<?> probe = pool.submit(() -> {
+                probeThread.set(Thread.currentThread().getName());
+                probeContext.set(Contexts.current());
+                try {
+                    Contexts.current(OrderContext.class);
+                } catch (IllegalStateException e) {
+                    probeTypedFailure.set(e);
+                }
+            });
+            probe.get(5, TimeUnit.SECONDS);
+
+            assertEquals(operator.threadName.get(), probeThread.get(),
+                    "probe must run on the same pooled worker thread");
+            assertNull(probeContext.get(), "context must not leak onto the pooled worker thread");
+            assertInstanceOf(IllegalStateException.class, probeTypedFailure.get());
+        } finally {
+            engine.close();
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void nullContextExecutionDoesNotSeePreviousExecutionsContextOnSameWorkerThread()
+            throws Exception {
+        ExecutorService pool = namedPool("context-pool", 1);
+        DagEngine engine = DagEngine.builder().executor(pool).build();
+        try {
+            ContextAwareOperator withContext = new ContextAwareOperator();
+            Dag contextDag = Dag.builder()
+                    .node(Node.builder().id("node").operator(withContext).build())
+                    .build();
+            ExecutionResult first = engine.execute(contextDag, new OrderContext("first")).await();
+            assertEquals(Status.SUCCEEDED, first.status());
+
+            NullContextProbeOperator withoutContext = new NullContextProbeOperator();
+            Dag nullContextDag = Dag.builder()
+                    .node(Node.builder().id("node").operator(withoutContext).build())
+                    .build();
+            ExecutionResult second = engine.execute(nullContextDag, null).await();
+
+            assertEquals(Status.SUCCEEDED, second.status());
+            assertTrue(withoutContext.executed.get());
+            assertNull(withoutContext.seen.get());
+            assertInstanceOf(IllegalStateException.class, withoutContext.typedFailure.get());
+        } finally {
+            engine.close();
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void typedAccessThrowsIllegalStateExceptionWhenContextTypeDoesNotMatch() throws Exception {
+        DagEngine engine = DagEngine.builder().build();
+        try {
+            WrongContextTypeOperator operator = new WrongContextTypeOperator();
+            Dag dag = Dag.builder()
+                    .node(Node.builder().id("node").operator(operator).build())
+                    .build();
+
+            ExecutionResult result = engine.execute(dag, new OrderContext("order-1")).await();
+
+            assertEquals(Status.FAILED, result.status());
+            assertTrue(operator.otherContextTypeRejected.get());
+            assertInstanceOf(IllegalStateException.class, result.failure().orElseThrow());
+        } finally {
+            engine.close();
         }
     }
 }
