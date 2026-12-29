@@ -516,11 +516,13 @@ public final class DagEngine implements AutoCloseable {
         private Completion finishLocked(Status finalStatus, String failedNodeId, Throwable failure) {
             terminal = true;
             List<Thread> threadsToInterrupt = new ArrayList<>();
+            List<String> cancelledNodeIds = new ArrayList<>();
             for (Map.Entry<String, Status> entry : nodeStatuses.entrySet()) {
                 Status nodeStatus = entry.getValue();
                 if (nodeStatus == Status.PENDING
                         || (nodeStatus == Status.RUNNING && !entry.getKey().equals(failedNodeId))) {
                     entry.setValue(Status.CANCELLED);
+                    cancelledNodeIds.add(entry.getKey());
                 }
             }
             for (Map.Entry<String, Attempt> entry : currentAttempts.entrySet()) {
@@ -536,6 +538,10 @@ public final class DagEngine implements AutoCloseable {
             ExecutionResult result = new ExecutionResult(
                     executionId, finalStatus, nodeStatuses, outputs, fallbackNodes,
                     failedNodeId, failure);
+            for (String cancelledNodeId : cancelledNodeIds) {
+                enqueueEventLocked(listener ->
+                        listener.nodeCancelled(executionId, cancelledNodeId));
+            }
             enqueueEventLocked(listener -> listener.workflowFinished(executionId, result));
             return new Completion(finalStatus, result, threadsToInterrupt);
         }
