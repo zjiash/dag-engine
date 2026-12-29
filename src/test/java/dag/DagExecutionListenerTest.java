@@ -9,7 +9,6 @@ import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -295,7 +294,7 @@ class DagExecutionListenerTest {
     private static ExecutionResult runAllEventScenario(AllEventScenario scenario,
                                                        ExecutionListener... listeners)
             throws Exception {
-        ExecutorService executor = daemonPool(2);
+        ExecutorService executor = TestExecutors.daemonPool(2);
         try {
             DagEngine.Builder builder = DagEngine.builder().executor(executor);
             if (listeners.length > 0) {
@@ -311,14 +310,6 @@ class DagExecutionListenerTest {
             scenario.blocking.release.countDown();
             executor.shutdownNow();
         }
-    }
-
-    private static ExecutorService daemonPool(int threads) {
-        return Executors.newFixedThreadPool(threads, runnable -> {
-            Thread thread = new Thread(runnable);
-            thread.setDaemon(true);
-            return thread;
-        });
     }
 
     private static Node node(String id, Operator operator) {
@@ -638,7 +629,7 @@ class DagExecutionListenerTest {
     @Test
     void cancelEmitsNodeCancelledForRunningAndPendingNodesBeforeWorkflowFinished()
             throws Exception {
-        ExecutorService executor = daemonPool(2);
+        ExecutorService executor = TestExecutors.daemonPool(2);
         try {
             List<String> events = Collections.synchronizedList(new ArrayList<>());
             AtomicReference<ExecutionResult> finishedResult = new AtomicReference<>();
@@ -716,7 +707,7 @@ class DagExecutionListenerTest {
 
     @Test
     void failFastEmitsNodeFailedAndNodeCancelledForCancelledNodes() throws Exception {
-        ExecutorService executor = daemonPool(2);
+        ExecutorService executor = TestExecutors.daemonPool(2);
         try {
             List<String> events = Collections.synchronizedList(new ArrayList<>());
             AtomicReference<Throwable> nodeFailure = new AtomicReference<>();
@@ -1039,7 +1030,7 @@ class DagExecutionListenerTest {
 
     @Test
     void parallelExecutionKeepsPerNodeOrderingAndWorkflowBoundaries() throws Exception {
-        ExecutorService executor = daemonPool(4);
+        ExecutorService executor = TestExecutors.daemonPool(4);
         try {
             CyclicBarrier barrier = new CyclicBarrier(4);
             Operator parallel = new Operator() {

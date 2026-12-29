@@ -9,7 +9,6 @@ import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -108,20 +107,18 @@ class DagTimeoutTest {
     }
 
     static class IndependentBudgetOperator implements Operator {
-        private final long waitPastPrimaryDeadlineMillis;
+        private final Duration fallbackHold;
         private final CountDownLatch primaryRelease = new CountDownLatch(1);
         private final CountDownLatch probe = new CountDownLatch(1);
         final CountDownLatch fallbackStarted = new CountDownLatch(1);
         final CountDownLatch fallbackInterrupted = new CountDownLatch(1);
-        private volatile long primaryStartedNanos;
 
-        IndependentBudgetOperator(long waitPastPrimaryDeadlineMillis) {
-            this.waitPastPrimaryDeadlineMillis = waitPastPrimaryDeadlineMillis;
+        IndependentBudgetOperator(Duration fallbackHold) {
+            this.fallbackHold = fallbackHold;
         }
 
         @OpExecute
         public String execute() throws InterruptedException {
-            primaryStartedNanos = System.nanoTime();
             primaryRelease.await();
             return "primary-late";
         }
@@ -129,16 +126,13 @@ class DagTimeoutTest {
         @OpFallback
         public String fallback() throws InterruptedException {
             fallbackStarted.countDown();
-            long target = primaryStartedNanos
-                    + TimeUnit.MILLISECONDS.toNanos(waitPastPrimaryDeadlineMillis);
-            long remaining = target - System.nanoTime();
-            if (remaining > 0) {
-                try {
-                    probe.await(remaining, TimeUnit.NANOSECONDS);
-                } catch (InterruptedException e) {
-                    fallbackInterrupted.countDown();
-                    throw e;
-                }
+            try {
+                // Hold for part of this attempt's own budget; a budget wrongly consumed by the
+                // timed-out primary would interrupt the fallback long before this elapses.
+                probe.await(fallbackHold.toNanos(), TimeUnit.NANOSECONDS);
+            } catch (InterruptedException e) {
+                fallbackInterrupted.countDown();
+                throw e;
             }
             return "fallback-ok";
         }
@@ -272,14 +266,6 @@ class DagTimeoutTest {
         }
     }
 
-    private static ExecutorService daemonPool(int threads) {
-        return Executors.newFixedThreadPool(threads, runnable -> {
-            Thread thread = new Thread(runnable);
-            thread.setDaemon(true);
-            return thread;
-        });
-    }
-
     @Test
     void nodeTimeoutIsOptionalAndPreservedByBuild() {
         Duration configured = Duration.ofMillis(150);
@@ -388,7 +374,7 @@ class DagTimeoutTest {
     @Test
     void mainAndFallbackEachGetTheirOwnFullTimeoutBudget() throws Exception {
         Duration timeout = Duration.ofMillis(200);
-        IndependentBudgetOperator operator = new IndependentBudgetOperator(300);
+        IndependentBudgetOperator operator = new IndependentBudgetOperator(Duration.ofMillis(100));
         Node node = Node.builder().id("node").operator(operator).timeout(timeout).build();
         Dag dag = Dag.builder().node(node).build();
 
@@ -409,7 +395,7 @@ class DagTimeoutTest {
     @Test
     void fallbackTimeoutFailsNodeAndTriggersFailFast() throws Exception {
         Duration timeout = Duration.ofMillis(150);
-        ExecutorService executor = daemonPool(2);
+        ExecutorService executor = TestExecutors.daemonPool(2);
         InterruptibleBlockingOperator other = new InterruptibleBlockingOperator();
         ThrowingPrimaryBlockingFallbackOperator failing =
                 new ThrowingPrimaryBlockingFallbackOperator(other.started);

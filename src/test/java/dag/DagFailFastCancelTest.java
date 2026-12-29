@@ -7,7 +7,6 @@ import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -19,14 +18,6 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class DagFailFastCancelTest {
-
-    private static ExecutorService daemonPool(int threads) {
-        return Executors.newFixedThreadPool(threads, runnable -> {
-            Thread thread = new Thread(runnable);
-            thread.setDaemon(true);
-            return thread;
-        });
-    }
 
     static class OkOperator implements Operator {
         @OpExecute
@@ -166,7 +157,7 @@ class DagFailFastCancelTest {
 
     @Test
     void nodeFailureFailsFastCancelsPendingInterruptsRunningAndRecordsFailure() throws Exception {
-        ExecutorService executor = daemonPool(3);
+        ExecutorService executor = TestExecutors.daemonPool(3);
         try {
             InterruptibleBlockingOperator running = new InterruptibleBlockingOperator();
             FailingOperator failing = new FailingOperator(running.started);
@@ -254,7 +245,7 @@ class DagFailFastCancelTest {
     @Test
     void cancelCancelsRunningAndPendingNodesInterruptsRunningAndPreservesCompletedOutputs()
             throws Exception {
-        ExecutorService executor = daemonPool(3);
+        ExecutorService executor = TestExecutors.daemonPool(3);
         try {
             CancelBlockingOperator running = new CancelBlockingOperator();
             NeverRunsOperator pending = new NeverRunsOperator();
@@ -343,7 +334,7 @@ class DagFailFastCancelTest {
 
     @Test
     void whenConcurrentNodesFailFirstFailureIsRecordedAndOtherIsCancelled() throws Exception {
-        ExecutorService executor = daemonPool(2);
+        ExecutorService executor = TestExecutors.daemonPool(2);
         try {
             CyclicBarrier barrier = new CyclicBarrier(2);
             BarrierFailingOperator alpha = new BarrierFailingOperator(barrier, "alpha-boom");

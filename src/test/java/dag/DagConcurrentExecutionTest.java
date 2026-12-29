@@ -9,7 +9,6 @@ import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -60,18 +59,10 @@ class DagConcurrentExecutionTest {
         }
     }
 
-    private static ExecutorService daemonPool(int threads) {
-        return Executors.newFixedThreadPool(threads, runnable -> {
-            Thread thread = new Thread(runnable);
-            thread.setDaemon(true);
-            return thread;
-        });
-    }
-
     @Test
     void sameDagExecutedConcurrentlyYieldsIsolatedResultsAndNodeStates() throws Exception {
         int executions = 4;
-        ExecutorService executor = daemonPool(executions);
+        ExecutorService executor = TestExecutors.daemonPool(executions);
         try (DagEngine engine = DagEngine.builder().executor(executor).build()) {
             CyclicBarrier barrier = new CyclicBarrier(executions);
             AtomicInteger sequence = new AtomicInteger();
@@ -117,7 +108,7 @@ class DagConcurrentExecutionTest {
 
     @Test
     void oneExecutionRunningDoesNotBlockAnotherExecutionOfSameDag() throws Exception {
-        ExecutorService executor = daemonPool(2);
+        ExecutorService executor = TestExecutors.daemonPool(2);
         try (DagEngine engine = DagEngine.builder().executor(executor).build()) {
             FirstRunBlocksOperator operator = new FirstRunBlocksOperator();
             Dag dag = Dag.builder()

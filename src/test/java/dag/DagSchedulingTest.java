@@ -2,10 +2,12 @@ package dag;
 
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -130,7 +132,6 @@ class DagSchedulingTest {
     static class JoinCheckingOperator implements Operator {
         private final AtomicBoolean firstDone;
         private final AtomicBoolean secondDone;
-        final CountDownLatch started = new CountDownLatch(1);
 
         JoinCheckingOperator(AtomicBoolean firstDone, AtomicBoolean secondDone) {
             this.firstDone = firstDone;
@@ -139,7 +140,6 @@ class DagSchedulingTest {
 
         @OpExecute
         public String execute(String a, String b) {
-            started.countDown();
             return firstDone.get() + ":" + secondDone.get() + ":" + a + b;
         }
     }
@@ -149,16 +149,13 @@ class DagSchedulingTest {
         private final AtomicInteger maxActive;
         private final CountDownLatch release;
         private final CountDownLatch twoActive;
-        private final CountDownLatch threeActive;
 
         ConcurrencyTrackingOperator(AtomicInteger active, AtomicInteger maxActive,
-                                    CountDownLatch release, CountDownLatch twoActive,
-                                    CountDownLatch threeActive) {
+                                    CountDownLatch release, CountDownLatch twoActive) {
             this.active = active;
             this.maxActive = maxActive;
             this.release = release;
             this.twoActive = twoActive;
-            this.threeActive = threeActive;
         }
 
         @OpExecute
@@ -167,9 +164,6 @@ class DagSchedulingTest {
             maxActive.accumulateAndGet(now, Math::max);
             if (now >= 2) {
                 twoActive.countDown();
-            }
-            if (now >= 3) {
-                threeActive.countDown();
             }
             try {
                 release.await();
@@ -180,17 +174,9 @@ class DagSchedulingTest {
         }
     }
 
-    private static ExecutorService daemonPool(int threads) {
-        return Executors.newFixedThreadPool(threads, runnable -> {
-            Thread thread = new Thread(runnable);
-            thread.setDaemon(true);
-            return thread;
-        });
-    }
-
     @Test
     void independentBranchesExecuteConcurrently() throws Exception {
-        ExecutorService executor = daemonPool(2);
+        ExecutorService executor = TestExecutors.daemonPool(2);
         try {
             CyclicBarrier barrier = new CyclicBarrier(2);
             Node a = Node.builder().id("a").operator(new BarrierBranchOperator(barrier, "a")).build();
@@ -210,7 +196,7 @@ class DagSchedulingTest {
 
     @Test
     void diamondDagFansOutAndFansInPredecessorOutputsInEdgeListOrder() throws Exception {
-        ExecutorService executor = daemonPool(3);
+        ExecutorService executor = TestExecutors.daemonPool(3);
         try {
             CyclicBarrier barrier = new CyclicBarrier(2);
             Node source = Node.builder().id("source").operator(new SourceOperator()).build();
@@ -242,7 +228,7 @@ class DagSchedulingTest {
 
     @Test
     void successorIsScheduledAsSoonAsItsPredecessorCompletes() throws Exception {
-        ExecutorService executor = daemonPool(2);
+        ExecutorService executor = TestExecutors.daemonPool(2);
         try {
             BlockingRootOperator slow = new BlockingRootOperator();
             CountDownLatch childStarted = new CountDownLatch(1);
@@ -280,8 +266,20 @@ class DagSchedulingTest {
 
     @Test
     void nodeIsScheduledOnlyAfterAllPredecessorsSucceed() throws Exception {
-        ExecutorService executor = daemonPool(2);
+        ExecutorService executor = TestExecutors.daemonPool(2);
         try {
+            List<String> events = Collections.synchronizedList(new ArrayList<>());
+            ExecutionListener listener = new ExecutionListener() {
+                @Override
+                public void nodeStarted(String executionId, String nodeId) {
+                    events.add("nodeStarted:" + nodeId);
+                }
+
+                @Override
+                public void nodeSucceeded(String executionId, String nodeId, Object output) {
+                    events.add("nodeSucceeded:" + nodeId);
+                }
+            };
             FirstPredecessorOperator first = new FirstPredecessorOperator();
             SecondPredecessorOperator second = new SecondPredecessorOperator();
             JoinCheckingOperator join = new JoinCheckingOperator(first.done, second.done);
@@ -293,12 +291,10 @@ class DagSchedulingTest {
                     .edges(Edge.from(firstNode).to(joinNode), Edge.from(secondNode).to(joinNode))
                     .build();
 
-            ExecutionHandle handle = DagEngine.builder().executor(executor).build()
-                    .execute(dag);
+            ExecutionHandle handle = DagEngine.builder().executor(executor)
+                    .listener(listener).build().execute(dag);
             try {
                 assertTrue(first.finished.await(5, TimeUnit.SECONDS));
-                assertFalse(join.started.await(200, TimeUnit.MILLISECONDS),
-                        "join must wait for every predecessor to succeed");
             } finally {
                 second.release.countDown();
             }
@@ -306,6 +302,11 @@ class DagSchedulingTest {
             ExecutionResult result = handle.await();
             assertEquals(Status.SUCCEEDED, result.status());
             assertEquals("true:true:ab", result.output("join", String.class));
+            int joinStarted = events.indexOf("nodeStarted:join");
+            assertTrue(events.indexOf("nodeSucceeded:first") < joinStarted,
+                    "join must not start before first succeeds: " + events);
+            assertTrue(events.indexOf("nodeSucceeded:second") < joinStarted,
+                    "join must not start before second succeeds: " + events);
         } finally {
             executor.shutdownNow();
         }
@@ -313,7 +314,7 @@ class DagSchedulingTest {
 
     @Test
     void unsetMaxParallelismLeavesConcurrencyLimitedOnlyByExecutor() throws Exception {
-        ExecutorService executor = daemonPool(4);
+        ExecutorService executor = TestExecutors.daemonPool(4);
         try {
             CyclicBarrier barrier = new CyclicBarrier(4);
             Dag.Builder builder = Dag.builder();
@@ -337,35 +338,47 @@ class DagSchedulingTest {
 
     @Test
     void maxParallelismLimitsConcurrentlyRunningNodes() throws Exception {
-        ExecutorService executor = daemonPool(4);
+        ExecutorService executor = TestExecutors.daemonPool(4);
         try {
             AtomicInteger active = new AtomicInteger();
             AtomicInteger maxActive = new AtomicInteger();
+            AtomicInteger activeByEvents = new AtomicInteger();
+            AtomicInteger maxActiveByEvents = new AtomicInteger();
             CountDownLatch twoActive = new CountDownLatch(1);
-            CountDownLatch threeActive = new CountDownLatch(1);
             CountDownLatch release = new CountDownLatch(1);
+            ExecutionListener listener = new ExecutionListener() {
+                @Override
+                public void nodeStarted(String executionId, String nodeId) {
+                    maxActiveByEvents.accumulateAndGet(activeByEvents.incrementAndGet(), Math::max);
+                }
+
+                @Override
+                public void nodeSucceeded(String executionId, String nodeId, Object output) {
+                    activeByEvents.decrementAndGet();
+                }
+            };
             Operator operator = new ConcurrencyTrackingOperator(
-                    active, maxActive, release, twoActive, threeActive);
+                    active, maxActive, release, twoActive);
             Dag.Builder builder = Dag.builder().maxParallelism(2);
             for (int i = 0; i < 4; i++) {
                 builder.node(Node.builder().id("n" + i).operator(operator).build());
             }
             Dag dag = builder.build();
 
-            ExecutionHandle handle = DagEngine.builder().executor(executor).build()
-                    .execute(dag);
+            ExecutionHandle handle = DagEngine.builder().executor(executor)
+                    .listener(listener).build().execute(dag);
             try {
                 assertTrue(twoActive.await(5, TimeUnit.SECONDS));
-                assertFalse(threeActive.await(200, TimeUnit.MILLISECONDS),
-                        "more than maxParallelism nodes must never run at once");
-                assertEquals(2, maxActive.get());
             } finally {
                 release.countDown();
             }
 
             ExecutionResult result = handle.await();
             assertEquals(Status.SUCCEEDED, result.status());
-            assertEquals(2, maxActive.get());
+            assertEquals(2, maxActive.get(),
+                    "more than maxParallelism nodes must never run at once");
+            assertEquals(2, maxActiveByEvents.get(),
+                    "nodeStarted events must never describe more than maxParallelism running nodes");
         } finally {
             executor.shutdownNow();
         }
