@@ -9,6 +9,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.OptionalInt;
+import java.util.UUID;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -67,7 +68,8 @@ public final class DagEngine {
 
         private final Dag dag;
         private final ExecutorService executor;
-        private final ExecutionHandle handle = new ExecutionHandle();
+        private final String executionId = UUID.randomUUID().toString();
+        private final ExecutionHandle handle = new ExecutionHandle(executionId);
         private final Object lock = new Object();
         private final Map<String, Status> nodeStatuses = new LinkedHashMap<>();
         private final Map<String, Object> outputs = new LinkedHashMap<>();
@@ -183,7 +185,8 @@ public final class DagEngine {
                     }
                 }
                 if (succeededCount == nodesById.size()) {
-                    completed = new ExecutionResult(Status.SUCCEEDED, nodeStatuses, outputs);
+                    completed = new ExecutionResult(
+                            executionId, Status.SUCCEEDED, nodeStatuses, outputs);
                 }
             }
             if (completed != null) {
