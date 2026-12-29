@@ -7,6 +7,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -15,7 +16,9 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class DagExecutionListenerTest {
@@ -153,6 +156,160 @@ class DagExecutionListenerTest {
         public String execute(String input) {
             calls.incrementAndGet();
             return input;
+        }
+    }
+
+    static class InputFallbackOperator implements Operator {
+        final IllegalStateException primaryFailure = new IllegalStateException("primary-boom");
+
+        @OpExecute
+        public String execute(String input) {
+            throw primaryFailure;
+        }
+
+        @OpFallback
+        public String fallback(String input) {
+            return input + "-fallback";
+        }
+    }
+
+    static final class RecordingListener {
+        final String label;
+        final List<String> events = Collections.synchronizedList(new ArrayList<>());
+        final List<String> executionIds = Collections.synchronizedList(new ArrayList<>());
+        final List<String> callLog;
+        final AtomicReference<Object> lastOutput = new AtomicReference<>();
+        final AtomicReference<Throwable> lastNodeFailure = new AtomicReference<>();
+        final AtomicReference<Throwable> lastFallbackCause = new AtomicReference<>();
+        final AtomicReference<ExecutionResult> lastResult = new AtomicReference<>();
+
+        RecordingListener(String label, List<String> callLog) {
+            this.label = label;
+            this.callLog = callLog;
+        }
+
+        ExecutionListener asListener() {
+            return new ExecutionListener() {
+                @Override
+                public void workflowStarted(String executionId) {
+                    record(executionId, "workflowStarted");
+                }
+
+                @Override
+                public void nodeStarted(String executionId, String nodeId) {
+                    record(executionId, "nodeStarted:" + nodeId);
+                }
+
+                @Override
+                public void nodeSucceeded(String executionId, String nodeId, Object output) {
+                    lastOutput.set(output);
+                    record(executionId, "nodeSucceeded:" + nodeId);
+                }
+
+                @Override
+                public void nodeFailed(String executionId, String nodeId, Throwable failure) {
+                    lastNodeFailure.set(failure);
+                    record(executionId, "nodeFailed:" + nodeId);
+                }
+
+                @Override
+                public void nodeCancelled(String executionId, String nodeId) {
+                    record(executionId, "nodeCancelled:" + nodeId);
+                }
+
+                @Override
+                public void nodeFallbackStarted(String executionId, String nodeId, Throwable cause) {
+                    lastFallbackCause.set(cause);
+                    record(executionId, "nodeFallbackStarted:" + nodeId);
+                }
+
+                @Override
+                public void workflowFinished(String executionId, ExecutionResult result) {
+                    lastResult.set(result);
+                    record(executionId, "workflowFinished");
+                }
+
+                private void record(String executionId, String event) {
+                    events.add(event);
+                    executionIds.add(executionId);
+                    if (callLog != null) {
+                        callLog.add(label + ":" + event);
+                    }
+                }
+            };
+        }
+    }
+
+    static final class AllEventScenario {
+        final Dag dag;
+        final BlockingMatchOperator blocking;
+        final FailingAfterLatchOperator failing;
+        final CountingOperator pending;
+        final InputFallbackOperator fallback;
+
+        AllEventScenario(Dag dag, BlockingMatchOperator blocking,
+                         FailingAfterLatchOperator failing, CountingOperator pending,
+                         InputFallbackOperator fallback) {
+            this.dag = dag;
+            this.blocking = blocking;
+            this.failing = failing;
+            this.pending = pending;
+            this.fallback = fallback;
+        }
+    }
+
+    private static final List<String> ALL_EVENT_SCENARIO_EVENTS = List.of(
+            "workflowStarted",
+            "nodeStarted:a",
+            "nodeStarted:c",
+            "nodeSucceeded:a",
+            "nodeStarted:b",
+            "nodeFallbackStarted:b",
+            "nodeSucceeded:b",
+            "nodeStarted:e",
+            "nodeFailed:c",
+            "nodeCancelled:e",
+            "nodeCancelled:d",
+            "workflowFinished");
+
+    private static AllEventScenario allEventScenario() {
+        InputFallbackOperator fallback = new InputFallbackOperator();
+        BlockingMatchOperator blocking = new BlockingMatchOperator();
+        FailingAfterLatchOperator failing = new FailingAfterLatchOperator(blocking.started);
+        CountingOperator pending = new CountingOperator();
+        Node a = node("a", new SeedOperator());
+        Node b = node("b", fallback);
+        Node e = node("e", blocking);
+        Node c = node("c", failing);
+        Node d = node("d", pending);
+        Dag dag = Dag.builder()
+                .nodes(a, b, e, c, d)
+                .edges(
+                        Edge.from(a).to(b),
+                        Edge.from(b).to(e),
+                        Edge.from(c).to(d))
+                .build();
+        return new AllEventScenario(dag, blocking, failing, pending, fallback);
+    }
+
+    private static ExecutionResult runAllEventScenario(AllEventScenario scenario,
+                                                       ExecutionListener... listeners)
+            throws Exception {
+        ExecutorService executor = daemonPool(2);
+        try {
+            DagEngine.Builder builder = DagEngine.builder().executor(executor);
+            if (listeners.length > 0) {
+                builder.listeners(listeners);
+            }
+            try (DagEngine engine = builder.build()) {
+                ExecutionResult result = engine.execute(scenario.dag)
+                        .future().get(5, TimeUnit.SECONDS);
+                assertTrue(scenario.blocking.interrupted.await(5, TimeUnit.SECONDS));
+                return result;
+            }
+        } finally {
+            scenario.blocking.release.countDown();
+            executor.shutdownNow();
         }
     }
 
@@ -621,6 +778,300 @@ class DagExecutionListenerTest {
                 assertEquals(Status.FAILED, result.status());
             } finally {
                 running.release.countDown();
+            }
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    static final class ThrowingListener implements ExecutionListener {
+        private final Throwable toThrow;
+
+        ThrowingListener(Throwable toThrow) {
+            this.toThrow = toThrow;
+        }
+
+        private void fail() {
+            if (toThrow instanceof RuntimeException runtime) {
+                throw runtime;
+            }
+            if (toThrow instanceof Error error) {
+                throw error;
+            }
+            throw new AssertionError(toThrow);
+        }
+
+        @Override
+        public void workflowStarted(String executionId) {
+            fail();
+        }
+
+        @Override
+        public void nodeStarted(String executionId, String nodeId) {
+            fail();
+        }
+
+        @Override
+        public void nodeSucceeded(String executionId, String nodeId, Object output) {
+            fail();
+        }
+
+        @Override
+        public void nodeFailed(String executionId, String nodeId, Throwable failure) {
+            fail();
+        }
+
+        @Override
+        public void nodeCancelled(String executionId, String nodeId) {
+            fail();
+        }
+
+        @Override
+        public void nodeFallbackStarted(String executionId, String nodeId, Throwable cause) {
+            fail();
+        }
+
+        @Override
+        public void workflowFinished(String executionId, ExecutionResult result) {
+            fail();
+        }
+    }
+
+    @Test
+    void multipleListenersReceiveAllSevenEventTypesInRegistrationOrder() throws Exception {
+        AllEventScenario scenario = allEventScenario();
+        List<String> callLog = Collections.synchronizedList(new ArrayList<>());
+        RecordingListener first = new RecordingListener("first", callLog);
+        RecordingListener second = new RecordingListener("second", callLog);
+
+        ExecutionResult result = runAllEventScenario(
+                scenario, first.asListener(), second.asListener());
+
+        assertEquals(ALL_EVENT_SCENARIO_EVENTS, first.events);
+        assertEquals(ALL_EVENT_SCENARIO_EVENTS, second.events);
+        assertEquals(ALL_EVENT_SCENARIO_EVENTS.size() * 2, callLog.size());
+        for (int i = 0; i < ALL_EVENT_SCENARIO_EVENTS.size(); i++) {
+            String event = ALL_EVENT_SCENARIO_EVENTS.get(i);
+            assertEquals("first:" + event, callLog.get(2 * i),
+                    "first registered listener must be notified first for " + event);
+            assertEquals("second:" + event, callLog.get(2 * i + 1),
+                    "second registered listener must follow first for " + event);
+        }
+        for (String executionId : first.executionIds) {
+            assertEquals(result.executionId(), executionId);
+        }
+        for (String executionId : second.executionIds) {
+            assertEquals(result.executionId(), executionId);
+        }
+        assertEquals("seed-fallback", first.lastOutput.get());
+        assertSame(scenario.fallback.primaryFailure, first.lastFallbackCause.get());
+        assertSame(scenario.failing.failure, first.lastNodeFailure.get());
+        assertSame(result, first.lastResult.get());
+        assertSame(result, second.lastResult.get());
+        assertEquals(Status.FAILED, result.status());
+        assertEquals("c", result.failedNodeId().orElseThrow());
+        assertSame(scenario.failing.failure, result.failure().orElseThrow());
+        assertEquals(0, scenario.pending.calls.get());
+    }
+
+    @Test
+    void listenerExceptionsAreIsolatedFromExecutionAndOtherListeners() throws Exception {
+        AllEventScenario scenario = allEventScenario();
+        ExecutionListener runtimeThrower = new ThrowingListener(
+                new IllegalStateException("listener-runtime-boom"));
+        ExecutionListener errorThrower = new ThrowingListener(
+                new AssertionError("listener-error-boom"));
+        RecordingListener recorder = new RecordingListener("recorder", null);
+
+        ExecutionResult result = runAllEventScenario(
+                scenario, runtimeThrower, errorThrower, recorder.asListener());
+
+        assertEquals(ALL_EVENT_SCENARIO_EVENTS, recorder.events);
+        assertEquals(Status.FAILED, result.status());
+        assertEquals("c", result.failedNodeId().orElseThrow());
+        assertSame(scenario.failing.failure, result.failure().orElseThrow());
+        assertSame(result, recorder.lastResult.get());
+        assertEquals(0, scenario.pending.calls.get());
+    }
+
+    @Test
+    void engineLevelListenerReceivesEventsForEveryExecution() throws Exception {
+        List<String> startedIds = Collections.synchronizedList(new ArrayList<>());
+        List<Status> finishedStatuses = Collections.synchronizedList(new ArrayList<>());
+        ExecutionListener listener = new ExecutionListener() {
+            @Override
+            public void workflowStarted(String executionId) {
+                startedIds.add(executionId);
+            }
+
+            @Override
+            public void workflowFinished(String executionId, ExecutionResult result) {
+                finishedStatuses.add(result.status());
+            }
+        };
+        Dag dag = Dag.builder().node(node("node", new SeedOperator())).build();
+        try (DagEngine engine = DagEngine.builder().listener(listener).build()) {
+            String firstId = engine.execute(dag).await().executionId();
+            String secondId = engine.execute(dag).await().executionId();
+
+            assertEquals(List.of(firstId, secondId), startedIds);
+            assertEquals(List.of(Status.SUCCEEDED, Status.SUCCEEDED), finishedStatuses);
+        }
+    }
+
+    @Test
+    void nullListenersAreRejected() {
+        assertThrows(NullPointerException.class, () -> DagEngine.builder().listener(null));
+        assertThrows(NullPointerException.class,
+                () -> DagEngine.builder().listeners((ExecutionListener[]) null));
+        assertThrows(NullPointerException.class,
+                () -> DagEngine.builder().listeners(new ExecutionListener[] {null}));
+    }
+
+    @Test
+    void nodeStartedCallbackRunsSynchronouslyBeforeNodeLogicStarts() throws Exception {
+        CountDownLatch callbackEntered = new CountDownLatch(1);
+        CountDownLatch releaseCallback = new CountDownLatch(1);
+        CountDownLatch operatorStarted = new CountDownLatch(1);
+        ExecutionListener listener = new ExecutionListener() {
+            @Override
+            public void nodeStarted(String executionId, String nodeId) {
+                callbackEntered.countDown();
+                try {
+                    releaseCallback.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        };
+        Operator operator = new Operator() {
+            @OpExecute
+            public String execute() {
+                operatorStarted.countDown();
+                return "ok";
+            }
+        };
+        Dag dag = Dag.builder().node(node("node", operator)).build();
+
+        try (DagEngine engine = DagEngine.builder().listener(listener).build()) {
+            ExecutionHandle handle = engine.execute(dag);
+            try {
+                assertTrue(callbackEntered.await(5, TimeUnit.SECONDS));
+                assertFalse(operatorStarted.await(200, TimeUnit.MILLISECONDS),
+                        "node logic must not start until nodeStarted callback returns");
+                assertFalse(handle.future().isDone());
+            } finally {
+                releaseCallback.countDown();
+            }
+            ExecutionResult result = handle.future().get(5, TimeUnit.SECONDS);
+            assertEquals(Status.SUCCEEDED, result.status());
+            assertEquals("ok", result.output("node", String.class));
+            assertTrue(operatorStarted.await(5, TimeUnit.SECONDS));
+        } finally {
+            releaseCallback.countDown();
+        }
+    }
+
+    @Test
+    void workflowFinishedCallbackRunsSynchronouslyBeforeResultCompletes() throws Exception {
+        CountDownLatch callbackEntered = new CountDownLatch(1);
+        CountDownLatch releaseCallback = new CountDownLatch(1);
+        ExecutionListener listener = new ExecutionListener() {
+            @Override
+            public void workflowFinished(String executionId, ExecutionResult result) {
+                callbackEntered.countDown();
+                try {
+                    releaseCallback.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        };
+        Dag dag = Dag.builder().node(node("node", new SeedOperator())).build();
+
+        try (DagEngine engine = DagEngine.builder().listener(listener).build()) {
+            ExecutionHandle handle = engine.execute(dag);
+            try {
+                assertTrue(callbackEntered.await(5, TimeUnit.SECONDS));
+                assertFalse(handle.future().isDone(),
+                        "execution result must not complete before workflowFinished returns");
+            } finally {
+                releaseCallback.countDown();
+            }
+            ExecutionResult result = handle.future().get(5, TimeUnit.SECONDS);
+            assertEquals(Status.SUCCEEDED, result.status());
+        } finally {
+            releaseCallback.countDown();
+        }
+    }
+
+    @Test
+    void nodeFallbackStartedIsDeliveredBeforeFallbackRuns() throws Exception {
+        List<String> order = Collections.synchronizedList(new ArrayList<>());
+        ExecutionListener listener = new ExecutionListener() {
+            @Override
+            public void nodeFallbackStarted(String executionId, String nodeId, Throwable cause) {
+                order.add("event:" + nodeId);
+            }
+        };
+        Operator operator = new Operator() {
+            @OpExecute
+            public String execute() {
+                throw new IllegalStateException("primary-boom");
+            }
+
+            @OpFallback
+            public String fallback() {
+                order.add("fallback");
+                return "fallback-value";
+            }
+        };
+        Dag dag = Dag.builder().node(node("node", operator)).build();
+
+        try (DagEngine engine = DagEngine.builder().listener(listener).build()) {
+            ExecutionResult result = engine.execute(dag).await();
+
+            assertEquals(Status.SUCCEEDED, result.status());
+            assertEquals("fallback-value", result.output("node", String.class));
+            assertEquals(List.of("event:node", "fallback"), order);
+        }
+    }
+
+    @Test
+    void parallelExecutionKeepsPerNodeOrderingAndWorkflowBoundaries() throws Exception {
+        ExecutorService executor = daemonPool(4);
+        try {
+            CyclicBarrier barrier = new CyclicBarrier(4);
+            Operator parallel = new Operator() {
+                @OpExecute
+                public String execute() throws Exception {
+                    barrier.await(5, TimeUnit.SECONDS);
+                    return "ok";
+                }
+            };
+            Dag.Builder dagBuilder = Dag.builder();
+            for (int i = 0; i < 4; i++) {
+                dagBuilder.node(node("n" + i, parallel));
+            }
+            Dag dag = dagBuilder.build();
+            RecordingListener recorder = new RecordingListener("recorder", null);
+
+            try (DagEngine engine = DagEngine.builder().executor(executor)
+                    .listener(recorder.asListener()).build()) {
+                ExecutionResult result = engine.execute(dag).await();
+                assertEquals(Status.SUCCEEDED, result.status());
+            }
+
+            assertEquals(10, recorder.events.size());
+            assertEquals("workflowStarted", recorder.events.get(0));
+            assertEquals("workflowFinished", recorder.events.get(recorder.events.size() - 1));
+            for (int i = 0; i < 4; i++) {
+                String nodeId = "n" + i;
+                int started = recorder.events.indexOf("nodeStarted:" + nodeId);
+                int succeeded = recorder.events.indexOf("nodeSucceeded:" + nodeId);
+                assertTrue(started > 0, "missing nodeStarted for " + nodeId);
+                assertTrue(succeeded > started,
+                        "nodeStarted must precede nodeSucceeded for " + nodeId);
             }
         } finally {
             executor.shutdownNow();

@@ -12,6 +12,9 @@ package dag;
  * <p>All methods have empty default implementations so a listener may override only the events it
  * cares about. An exception thrown by a listener is isolated: it does not affect the execution
  * result and does not prevent other listeners from receiving the same event.
+ *
+ * <p>Callbacks for a single execution are serialized, but callbacks for different executions of
+ * the same engine may run concurrently; listeners shared across executions should be thread-safe.
  */
 public interface ExecutionListener {
 
