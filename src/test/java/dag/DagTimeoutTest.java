@@ -6,9 +6,12 @@ import java.time.Duration;
 import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class DagTimeoutTest {
@@ -35,6 +38,16 @@ class DagTimeoutTest {
                 interrupted.countDown();
                 throw e;
             }
+        }
+    }
+
+    static class NeverRunsOperator implements Operator {
+        final AtomicInteger calls = new AtomicInteger();
+
+        @OpExecute
+        public String execute(String input) {
+            calls.incrementAndGet();
+            return input;
         }
     }
 
@@ -69,6 +82,39 @@ class DagTimeoutTest {
             assertEquals(Status.SUCCEEDED, result.status());
             assertEquals(Status.SUCCEEDED, result.nodeStatus("blocking"));
             assertEquals("released", result.output("blocking", String.class));
+        }
+    }
+
+    @Test
+    void mainLogicTimeoutInterruptsExecutionThreadAndFailsNodeWithFailFast() throws Exception {
+        Duration timeout = Duration.ofMillis(150);
+        InterruptibleBlockingOperator blocking = new InterruptibleBlockingOperator();
+        NeverRunsOperator pending = new NeverRunsOperator();
+        Node timedNode = Node.builder().id("timed").operator(blocking).timeout(timeout).build();
+        Node pendingNode = Node.builder().id("pending").operator(pending).build();
+        Dag dag = Dag.builder()
+                .nodes(timedNode, pendingNode)
+                .edge(Edge.from(timedNode).to(pendingNode))
+                .build();
+
+        try (DagEngine engine = DagEngine.builder().build()) {
+            ExecutionResult result = engine.execute(dag).future().get(5, TimeUnit.SECONDS);
+
+            assertEquals(Status.FAILED, result.status());
+            assertEquals(Status.FAILED, result.nodeStatus("timed"));
+            assertEquals(Status.CANCELLED, result.nodeStatus("pending"));
+            assertEquals(Optional.of("timed"), result.failedNodeId());
+            assertTrue(result.failure().orElseThrow() instanceof TimeoutException,
+                    "failure must be a TimeoutException, was " + result.failure());
+            assertTrue(blocking.interrupted.await(5, TimeUnit.SECONDS),
+                    "timed-out execution thread must receive an interrupt");
+            assertFalse(result.usedFallback("timed"));
+            assertEquals(0, pending.calls.get(),
+                    "successor of a timed-out node must never be dispatched");
+            assertThrows(IllegalStateException.class, () -> result.output("timed", String.class));
+            assertThrows(IllegalStateException.class, () -> result.output("pending", String.class));
+        } finally {
+            blocking.release.countDown();
         }
     }
 }
