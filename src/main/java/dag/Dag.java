@@ -5,9 +5,11 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Deque;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * An immutable workflow definition: nodes connected by an ordered list of edges.
@@ -62,15 +64,6 @@ public final class Dag {
             }
         }
         return incoming;
-    }
-
-    private static Map<String, Method> resolveExecuteMethods(List<Node> nodes) {
-        Map<String, Method> methods = new LinkedHashMap<>();
-        for (Node node : nodes) {
-            Method method = findSingleExecuteMethod(node);
-            methods.put(node.id(), method);
-        }
-        return methods;
     }
 
     private static Method findSingleExecuteMethod(Node node) {
@@ -157,8 +150,64 @@ public final class Dag {
         }
 
         public Dag build() {
-            Map<String, Method> executeMethods = resolveExecuteMethods(nodes);
+            if (nodes.isEmpty()) {
+                throw new DagValidationException("Dag must contain at least one node");
+            }
+            Map<String, Node> nodesById = new LinkedHashMap<>();
+            Map<String, Method> executeMethods = new LinkedHashMap<>();
+            for (Node node : nodes) {
+                if (node == null) {
+                    throw new DagValidationException("Node must not be null");
+                }
+                String id = node.id();
+                if (id == null || id.isBlank()) {
+                    throw new DagValidationException("Node ID must not be null or blank");
+                }
+                if (nodesById.containsKey(id)) {
+                    throw new DagValidationException("Duplicate node ID: '" + id + "'");
+                }
+                if (node.operator() == null) {
+                    throw new DagValidationException(
+                            "Node '" + id + "' must be bound to a non-null Operator");
+                }
+                Method method = findSingleExecuteMethod(node);
+                nodesById.put(id, node);
+                executeMethods.put(id, method);
+            }
+
+            Set<Node> nodeSet = Collections.newSetFromMap(new IdentityHashMap<>());
+            nodeSet.addAll(nodes);
+            for (Edge edge : edges) {
+                if (edge == null) {
+                    throw new DagValidationException("Edge must not be null");
+                }
+                Node from = edge.from();
+                Node to = edge.to();
+                if (from == null || to == null) {
+                    throw new DagValidationException("Edge must connect two nodes");
+                }
+                if (!nodeSet.contains(from) || !nodeSet.contains(to)) {
+                    throw new DagValidationException("Edge '" + from.id() + "' -> '" + to.id()
+                            + "' references a node that is not part of this Dag");
+                }
+                if (from.id().equals(to.id())) {
+                    throw new DagValidationException("Self-loop on node '" + from.id() + "'");
+                }
+            }
+
             List<Node> order = topologicalOrder(nodes, edges);
+            if (order.size() < nodes.size()) {
+                Set<Node> ordered = Collections.newSetFromMap(new IdentityHashMap<>());
+                ordered.addAll(order);
+                List<String> cyclic = new ArrayList<>();
+                for (Node node : nodes) {
+                    if (!ordered.contains(node)) {
+                        cyclic.add("'" + node.id() + "'");
+                    }
+                }
+                throw new DagValidationException(
+                        "Cycle detected in Dag involving node(s): " + String.join(", ", cyclic));
+            }
             return new Dag(nodes, edges, executeMethods, order);
         }
     }
