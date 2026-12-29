@@ -62,9 +62,24 @@ public final class DagEngine implements AutoCloseable {
         return new Builder();
     }
 
+    /**
+     * Executes {@code dag} asynchronously without a context; equivalent to
+     * {@link #execute(Dag, Context)} with {@code context = null}.
+     */
     public ExecutionHandle execute(Dag dag) {
+        return execute(dag, null);
+    }
+
+    /**
+     * Executes {@code dag} asynchronously with the given caller-supplied {@code context}.
+     *
+     * <p>{@code context} may be {@code null} and is never type-checked by the engine. Every node
+     * of this execution (including fallbacks) shares the same context instance, and operator
+     * methods read it through {@link Contexts#current()} or {@link Contexts#current(Class)}.
+     */
+    public ExecutionHandle execute(Dag dag, Context context) {
         Objects.requireNonNull(dag, "dag must not be null");
-        Execution execution = new Execution(dag, executor, timeoutScheduler, listeners);
+        Execution execution = new Execution(dag, executor, timeoutScheduler, context, listeners);
         return execution.start();
     }
 
@@ -134,6 +149,7 @@ public final class DagEngine implements AutoCloseable {
 
         private final Dag dag;
         private final ExecutorService executor;
+        private final Context context;
         private final ScheduledExecutorService timeoutScheduler;
         private final List<ExecutionListener> listeners;
         private final String executionId = UUID.randomUUID().toString();
@@ -162,11 +178,12 @@ public final class DagEngine implements AutoCloseable {
         private boolean dispatching;
 
         private Execution(Dag dag, ExecutorService executor,
-                          ScheduledExecutorService timeoutScheduler,
+                          ScheduledExecutorService timeoutScheduler, Context context,
                           List<ExecutionListener> listeners) {
             this.dag = dag;
             this.executor = executor;
             this.timeoutScheduler = timeoutScheduler;
+            this.context = context;
             this.listeners = listeners;
             this.handle = new ExecutionHandle(executionId, this::cancel);
             OptionalInt limit = dag.maxParallelism();
@@ -377,7 +394,7 @@ public final class DagEngine implements AutoCloseable {
             Object output = null;
             Throwable failure = null;
             try {
-                output = invoke(node, attempt.method, attempt.args);
+                output = invokeWithContext(node, attempt.method, attempt.args);
             } catch (Throwable thrown) {
                 failure = thrown;
             } finally {
@@ -555,6 +572,16 @@ public final class DagEngine implements AutoCloseable {
             handle.setStatus(completion.status);
             flushEvents();
             handle.future().complete(completion.result);
+        }
+
+        private Object invokeWithContext(Node node, Method method, List<Object> args)
+                throws Throwable {
+            Context previous = Contexts.swap(context);
+            try {
+                return invoke(node, method, args);
+            } finally {
+                Contexts.restore(previous);
+            }
         }
 
         private Object invoke(Node node, Method method, List<Object> args) throws Throwable {
