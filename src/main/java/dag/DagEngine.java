@@ -229,7 +229,7 @@ public final class DagEngine implements AutoCloseable {
                 }
                 usedFallback = true;
                 try {
-                    output = invoke(node, fallback, args);
+                    output = invokeWithContext(node, fallback, args);
                 } catch (Throwable fallbackFailure) {
                     nodeFailed(node, fallbackFailure, true);
                     return;
