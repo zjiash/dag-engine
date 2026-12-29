@@ -49,9 +49,24 @@ public final class DagEngine implements AutoCloseable {
         return new Builder();
     }
 
+    /**
+     * Executes {@code dag} asynchronously without a context; equivalent to
+     * {@link #execute(Dag, Context)} with {@code context = null}.
+     */
     public ExecutionHandle execute(Dag dag) {
+        return execute(dag, null);
+    }
+
+    /**
+     * Executes {@code dag} asynchronously with the given caller-supplied {@code context}.
+     *
+     * <p>{@code context} may be {@code null} and is never type-checked by the engine. Every node
+     * of this execution (including fallbacks) shares the same context instance, and operator
+     * methods read it through {@link Contexts#current()} or {@link Contexts#current(Class)}.
+     */
+    public ExecutionHandle execute(Dag dag, Context context) {
         Objects.requireNonNull(dag, "dag must not be null");
-        Execution execution = new Execution(dag, executor);
+        Execution execution = new Execution(dag, executor, context);
         return execution.start();
     }
 
@@ -89,6 +104,7 @@ public final class DagEngine implements AutoCloseable {
 
         private final Dag dag;
         private final ExecutorService executor;
+        private final Context context;
         private final String executionId = UUID.randomUUID().toString();
         private final ExecutionHandle handle;
         private final Object lock = new Object();
@@ -108,9 +124,10 @@ public final class DagEngine implements AutoCloseable {
         private boolean terminal;
         private boolean dispatching;
 
-        private Execution(Dag dag, ExecutorService executor) {
+        private Execution(Dag dag, ExecutorService executor, Context context) {
             this.dag = dag;
             this.executor = executor;
+            this.context = context;
             this.handle = new ExecutionHandle(executionId, this::cancel);
             OptionalInt limit = dag.maxParallelism();
             this.maxParallelism = limit.isPresent() ? limit.getAsInt() : null;
@@ -203,7 +220,7 @@ public final class DagEngine implements AutoCloseable {
             Object output;
             boolean usedFallback = false;
             try {
-                output = invoke(node, dag.executeMethod(node.id()), args);
+                output = invokeWithContext(node, dag.executeMethod(node.id()), args);
             } catch (Throwable primaryFailure) {
                 Method fallback = dag.fallbackMethod(node.id());
                 if (fallback == null || !isActive(node)) {
@@ -308,6 +325,16 @@ public final class DagEngine implements AutoCloseable {
             }
             handle.setStatus(completion.status);
             handle.future().complete(completion.result);
+        }
+
+        private Object invokeWithContext(Node node, Method method, List<Object> args)
+                throws Throwable {
+            Context previous = Contexts.swap(context);
+            try {
+                return invoke(node, method, args);
+            } finally {
+                Contexts.restore(previous);
+            }
         }
 
         private Object invoke(Node node, Method method, List<Object> args) throws Throwable {
