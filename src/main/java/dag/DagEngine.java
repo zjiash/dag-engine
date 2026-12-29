@@ -66,7 +66,7 @@ public final class DagEngine {
 
         private final Dag dag;
         private final ExecutorService executor;
-        private final ExecutionHandle handle = new ExecutionHandle();
+        private final ExecutionHandle handle;
         private final Object lock = new Object();
         private final Map<String, Status> nodeStatuses = new LinkedHashMap<>();
         private final Map<String, Object> outputs = new LinkedHashMap<>();
@@ -86,6 +86,7 @@ public final class DagEngine {
         private Execution(Dag dag, ExecutorService executor) {
             this.dag = dag;
             this.executor = executor;
+            this.handle = new ExecutionHandle(this::cancel);
             OptionalInt limit = dag.maxParallelism();
             this.maxParallelism = limit.isPresent() ? limit.getAsInt() : null;
 
@@ -114,6 +115,17 @@ public final class DagEngine {
             handle.setStatus(Status.RUNNING);
             dispatch();
             return handle;
+        }
+
+        private void cancel() {
+            Completion completion;
+            synchronized (lock) {
+                if (terminal) {
+                    return;
+                }
+                completion = finishLocked(Status.CANCELLED, null, null);
+            }
+            publish(completion);
         }
 
         private void dispatch() {

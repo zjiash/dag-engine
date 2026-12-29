@@ -66,6 +66,24 @@ class DagFailFastCancelTest {
         }
     }
 
+    static class CancelBlockingOperator implements Operator {
+        final CountDownLatch started = new CountDownLatch(1);
+        final CountDownLatch interrupted = new CountDownLatch(1);
+        final CountDownLatch neverReleased = new CountDownLatch(1);
+
+        @OpExecute
+        public String execute(String input) throws InterruptedException {
+            started.countDown();
+            try {
+                neverReleased.await();
+                return input + "-released";
+            } catch (InterruptedException e) {
+                interrupted.countDown();
+                return input + "-late";
+            }
+        }
+    }
+
     static class NeverRunsOperator implements Operator {
         final AtomicInteger calls = new AtomicInteger();
 
@@ -213,5 +231,95 @@ class DagFailFastCancelTest {
         } finally {
             executor.shutdownNow();
         }
+    }
+
+    @Test
+    void cancelCancelsRunningAndPendingNodesInterruptsRunningAndPreservesCompletedOutputs()
+            throws Exception {
+        ExecutorService executor = daemonPool(3);
+        try {
+            CancelBlockingOperator running = new CancelBlockingOperator();
+            NeverRunsOperator pending = new NeverRunsOperator();
+            Node okNode = Node.builder().id("ok").operator(new OkOperator()).build();
+            Node runningNode = Node.builder().id("running").operator(running).build();
+            Node pendingNode = Node.builder().id("pending").operator(pending).build();
+            Dag dag = Dag.builder()
+                    .nodes(okNode, runningNode, pendingNode)
+                    .edges(
+                            Edge.from(okNode).to(runningNode),
+                            Edge.from(runningNode).to(pendingNode))
+                    .build();
+
+            ExecutionHandle handle = DagEngine.builder().executor(executor).build().execute(dag);
+            assertTrue(running.started.await(5, TimeUnit.SECONDS));
+            assertEquals(Status.RUNNING, handle.status());
+
+            handle.cancel();
+
+            ExecutionResult result = handle.future().get(5, TimeUnit.SECONDS);
+            assertEquals(Status.CANCELLED, handle.status());
+            assertEquals(Status.CANCELLED, result.status());
+            assertEquals(Status.SUCCEEDED, result.nodeStatus("ok"));
+            assertEquals("kept", result.output("ok", String.class));
+            assertEquals(Status.CANCELLED, result.nodeStatus("running"));
+            assertEquals(Status.CANCELLED, result.nodeStatus("pending"));
+            assertTrue(result.failedNodeId().isEmpty());
+            assertTrue(result.failure().isEmpty());
+            assertTrue(running.interrupted.await(5, TimeUnit.SECONDS),
+                    "RUNNING node thread must receive an interrupt on cancel");
+            assertEquals(0, pending.calls.get(), "PENDING node must never be dispatched");
+            assertThrows(IllegalStateException.class, () -> result.output("running", String.class));
+
+            handle.cancel();
+            assertEquals(Status.CANCELLED, handle.status());
+            assertEquals(Status.CANCELLED, handle.await().status());
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void cancelCompletesImmediatelyEvenWhenRunningNodeIgnoresInterrupt() throws Exception {
+        TrackingExecutor executor = new TrackingExecutor(1, 1);
+        try {
+            CountDownLatch started = new CountDownLatch(1);
+            StubbornOperator stubborn = new StubbornOperator(
+                    started, StubbornOperator.LateOutcome.RETURN);
+            Node node = Node.builder().id("stubborn").operator(stubborn).build();
+            Dag dag = Dag.builder().node(node).build();
+
+            ExecutionHandle handle = DagEngine.builder().executor(executor).build().execute(dag);
+            assertTrue(started.await(5, TimeUnit.SECONDS));
+            handle.cancel();
+
+            ExecutionResult result = handle.future().get(5, TimeUnit.SECONDS);
+            assertEquals(Status.CANCELLED, handle.status());
+            assertEquals(Status.CANCELLED, result.status());
+            assertEquals(Status.CANCELLED, result.nodeStatus("stubborn"));
+            assertTrue(stubborn.interrupted.await(5, TimeUnit.SECONDS));
+
+            stubborn.release.countDown();
+            assertTrue(executor.finishedTasks.await(5, TimeUnit.SECONDS));
+            assertEquals(Status.CANCELLED, handle.status());
+            assertEquals(Status.CANCELLED, result.nodeStatus("stubborn"));
+            assertThrows(IllegalStateException.class, () -> result.output("stubborn", String.class));
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void cancelAfterCompletionDoesNotChangeSucceededResult() throws Exception {
+        Node node = Node.builder().id("ok").operator(new OkOperator()).build();
+        Dag dag = Dag.builder().node(node).build();
+        ExecutionHandle handle = DagEngine.builder().build().execute(dag);
+
+        ExecutionResult result = handle.await();
+        handle.cancel();
+
+        assertEquals(Status.SUCCEEDED, handle.status());
+        assertEquals(Status.SUCCEEDED, handle.await().status());
+        assertEquals(Status.SUCCEEDED, result.nodeStatus("ok"));
+        assertEquals("kept", result.output("ok", String.class));
     }
 }
