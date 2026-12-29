@@ -3,6 +3,7 @@ package dag;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Optional;
 
 /**
  * Result of a finished execution: final status, per-node statuses and node outputs.
@@ -13,13 +14,17 @@ public final class ExecutionResult {
     private final Status status;
     private final Map<String, Status> nodeStatuses;
     private final Map<String, Object> outputs;
+    private final String failedNodeId;
+    private final Throwable failure;
 
     ExecutionResult(String executionId, Status status, Map<String, Status> nodeStatuses,
-                    Map<String, Object> outputs) {
+                    Map<String, Object> outputs, String failedNodeId, Throwable failure) {
         this.executionId = executionId;
         this.status = status;
         this.nodeStatuses = Collections.unmodifiableMap(new LinkedHashMap<>(nodeStatuses));
         this.outputs = Collections.unmodifiableMap(new LinkedHashMap<>(outputs));
+        this.failedNodeId = failedNodeId;
+        this.failure = failure;
     }
 
     /**
@@ -32,6 +37,20 @@ public final class ExecutionResult {
 
     public Status status() {
         return status;
+    }
+
+    /**
+     * ID of the node whose failure triggered fail-fast, if the execution failed.
+     */
+    public Optional<String> failedNodeId() {
+        return Optional.ofNullable(failedNodeId);
+    }
+
+    /**
+     * Exception thrown by the first failed node, present when the execution failed.
+     */
+    public Optional<Throwable> failure() {
+        return Optional.ofNullable(failure);
     }
 
     public Status nodeStatus(String nodeId) {

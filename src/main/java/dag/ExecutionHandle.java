@@ -14,9 +14,11 @@ public final class ExecutionHandle {
     private final String executionId;
     private final AtomicReference<Status> status = new AtomicReference<>(Status.PENDING);
     private final CompletableFuture<ExecutionResult> future = new CompletableFuture<>();
+    private final Runnable cancelAction;
 
-    ExecutionHandle(String executionId) {
+    ExecutionHandle(String executionId, Runnable cancelAction) {
         this.executionId = executionId;
+        this.cancelAction = cancelAction;
     }
 
     /**
@@ -28,6 +30,15 @@ public final class ExecutionHandle {
 
     public Status status() {
         return status.get();
+    }
+
+    /**
+     * Cancels this execution: unfinished nodes are cancelled, running node threads are
+     * interrupted, and the execution completes immediately as CANCELLED. Has no effect once the
+     * execution has reached a terminal status.
+     */
+    public void cancel() {
+        cancelAction.run();
     }
 
     public ExecutionResult await() throws InterruptedException {
