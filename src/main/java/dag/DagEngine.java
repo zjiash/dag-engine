@@ -2,6 +2,7 @@ package dag;
 
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
@@ -15,6 +16,11 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -28,10 +34,12 @@ public final class DagEngine implements AutoCloseable {
 
     private final ExecutorService executor;
     private final boolean ownsExecutor;
+    private final ScheduledExecutorService timeoutScheduler;
 
     private DagEngine(ExecutorService executor, boolean ownsExecutor) {
         this.executor = executor;
         this.ownsExecutor = ownsExecutor;
+        this.timeoutScheduler = createTimeoutScheduler();
     }
 
     /**
@@ -40,6 +48,7 @@ public final class DagEngine implements AutoCloseable {
      */
     @Override
     public void close() {
+        timeoutScheduler.shutdownNow();
         if (ownsExecutor) {
             executor.shutdown();
         }
@@ -66,7 +75,7 @@ public final class DagEngine implements AutoCloseable {
      */
     public ExecutionHandle execute(Dag dag, Context context) {
         Objects.requireNonNull(dag, "dag must not be null");
-        Execution execution = new Execution(dag, executor, context);
+        Execution execution = new Execution(dag, executor, timeoutScheduler, context);
         return execution.start();
     }
 
@@ -100,11 +109,22 @@ public final class DagEngine implements AutoCloseable {
         }
     }
 
+    private static ScheduledExecutorService createTimeoutScheduler() {
+        ScheduledThreadPoolExecutor scheduler = new ScheduledThreadPoolExecutor(1, runnable -> {
+            Thread thread = new Thread(runnable, "dag-engine-timeout");
+            thread.setDaemon(true);
+            return thread;
+        });
+        scheduler.setRemoveOnCancelPolicy(true);
+        return scheduler;
+    }
+
     private static final class Execution {
 
         private final Dag dag;
         private final ExecutorService executor;
         private final Context context;
+        private final ScheduledExecutorService timeoutScheduler;
         private final String executionId = UUID.randomUUID().toString();
         private final ExecutionHandle handle;
         private final Object lock = new Object();
@@ -115,7 +135,7 @@ public final class DagEngine implements AutoCloseable {
         private final Map<String, List<Edge>> incomingEdges = new LinkedHashMap<>();
         private final Map<String, List<Edge>> outgoingEdges = new LinkedHashMap<>();
         private final Map<String, Integer> remainingPredecessors = new LinkedHashMap<>();
-        private final Map<String, Thread> runningThreads = new LinkedHashMap<>();
+        private final Map<String, Attempt> currentAttempts = new LinkedHashMap<>();
         private final Deque<Node> ready = new ArrayDeque<>();
         private final Integer maxParallelism;
 
@@ -124,9 +144,11 @@ public final class DagEngine implements AutoCloseable {
         private boolean terminal;
         private boolean dispatching;
 
-        private Execution(Dag dag, ExecutorService executor, Context context) {
+        private Execution(Dag dag, ExecutorService executor,
+                          ScheduledExecutorService timeoutScheduler, Context context) {
             this.dag = dag;
             this.executor = executor;
+            this.timeoutScheduler = timeoutScheduler;
             this.context = context;
             this.handle = new ExecutionHandle(executionId, this::cancel);
             OptionalInt limit = dag.maxParallelism();
@@ -189,7 +211,7 @@ public final class DagEngine implements AutoCloseable {
                         nodeStatuses.put(next.id(), Status.RUNNING);
                         running++;
                         try {
-                            executor.execute(() -> runNode(next));
+                            submitAttemptLocked(next, false, argumentsForLocked(next));
                         } catch (RuntimeException rejection) {
                             nodeStatuses.put(next.id(), Status.FAILED);
                             running--;
@@ -206,58 +228,71 @@ public final class DagEngine implements AutoCloseable {
             }
         }
 
-        private void runNode(Node node) {
+        private List<Object> argumentsForLocked(Node node) {
             List<Object> args = new ArrayList<>();
-            synchronized (lock) {
-                if (terminal || nodeStatuses.get(node.id()) != Status.RUNNING) {
-                    return;
-                }
-                runningThreads.put(node.id(), Thread.currentThread());
-                for (Edge edge : incomingEdges.get(node.id())) {
-                    args.add(outputs.get(edge.from().id()));
-                }
+            for (Edge edge : incomingEdges.get(node.id())) {
+                args.add(outputs.get(edge.from().id()));
             }
-            Object output;
-            boolean usedFallback = false;
+            return args;
+        }
+
+        private void submitAttemptLocked(Node node, boolean fallback, List<Object> args) {
+            Method method = fallback ? dag.fallbackMethod(node.id()) : dag.executeMethod(node.id());
+            Attempt attempt = new Attempt(node, method, args, fallback);
+            currentAttempts.put(node.id(), attempt);
+            if (fallback) {
+                fallbackNodes.add(node.id());
+            }
             try {
-                output = invokeWithContext(node, dag.executeMethod(node.id()), args);
-            } catch (Throwable primaryFailure) {
-                Method fallback = dag.fallbackMethod(node.id());
-                if (fallback == null || !isActive(node)) {
-                    nodeFailed(node, primaryFailure, false);
-                    return;
-                }
-                usedFallback = true;
-                try {
-                    output = invokeWithContext(node, fallback, args);
-                } catch (Throwable fallbackFailure) {
-                    nodeFailed(node, fallbackFailure, true);
-                    return;
-                }
+                executor.execute(() -> runAttempt(attempt));
+            } catch (RuntimeException rejection) {
+                currentAttempts.remove(node.id());
+                throw rejection;
             }
-            nodeSucceeded(node, output, usedFallback);
         }
 
-        private boolean isActive(Node node) {
+        private void runAttempt(Attempt attempt) {
+            Node node = attempt.node;
             synchronized (lock) {
-                return !terminal && nodeStatuses.get(node.id()) == Status.RUNNING;
+                if (isStaleLocked(attempt)) {
+                    return;
+                }
+                attempt.thread = Thread.currentThread();
+                if (attempt.timeout != null) {
+                    attempt.timer = timeoutScheduler.schedule(() -> onAttemptTimeout(attempt),
+                            attempt.timeout.toNanos(), TimeUnit.NANOSECONDS);
+                }
+            }
+            Object output = null;
+            Throwable failure = null;
+            try {
+                output = invokeWithContext(node, attempt.method, attempt.args);
+            } catch (Throwable thrown) {
+                failure = thrown;
+            } finally {
+                Thread.interrupted();
+            }
+            if (failure == null) {
+                onAttemptCompleted(attempt, output);
+            } else {
+                onAttemptFailed(attempt, failure);
             }
         }
 
-        private void nodeSucceeded(Node node, Object output, boolean usedFallback) {
+        private void onAttemptCompleted(Attempt attempt, Object output) {
             Completion completion = null;
             synchronized (lock) {
-                if (terminal || nodeStatuses.get(node.id()) != Status.RUNNING) {
+                if (isStaleLocked(attempt)) {
+                    cancelTimer(attempt);
                     return;
                 }
+                cancelTimer(attempt);
+                Node node = attempt.node;
+                currentAttempts.remove(node.id());
                 nodeStatuses.put(node.id(), Status.SUCCEEDED);
                 outputs.put(node.id(), output);
-                if (usedFallback) {
-                    fallbackNodes.add(node.id());
-                }
                 running--;
                 succeededCount++;
-                runningThreads.remove(node.id());
                 for (Edge edge : outgoingEdges.get(node.id())) {
                     String successorId = edge.to().id();
                     int remaining = remainingPredecessors.merge(successorId, -1, Integer::sum);
@@ -276,21 +311,86 @@ public final class DagEngine implements AutoCloseable {
             }
         }
 
-        private void nodeFailed(Node node, Throwable failure, boolean usedFallback) {
-            Completion completion;
+        private void onAttemptFailed(Attempt attempt, Throwable failure) {
+            Completion completion = null;
             synchronized (lock) {
-                if (terminal || nodeStatuses.get(node.id()) != Status.RUNNING) {
+                if (isStaleLocked(attempt)) {
+                    cancelTimer(attempt);
                     return;
                 }
-                nodeStatuses.put(node.id(), Status.FAILED);
-                if (usedFallback) {
-                    fallbackNodes.add(node.id());
+                cancelTimer(attempt);
+                Node node = attempt.node;
+                currentAttempts.remove(node.id());
+                if (!attempt.fallback && dag.fallbackMethod(node.id()) != null) {
+                    try {
+                        submitAttemptLocked(node, true, attempt.args);
+                    } catch (RuntimeException rejection) {
+                        completion = nodeFailedLocked(node, rejection, true);
+                    }
+                } else {
+                    completion = nodeFailedLocked(node, failure, attempt.fallback);
                 }
-                running--;
-                runningThreads.remove(node.id());
-                completion = finishLocked(Status.FAILED, node.id(), failure);
             }
-            publish(completion);
+            if (completion != null) {
+                publish(completion);
+            }
+        }
+
+        private void onAttemptTimeout(Attempt attempt) {
+            Completion completion = null;
+            synchronized (lock) {
+                if (isStaleLocked(attempt)) {
+                    return;
+                }
+                attempt.timedOut = true;
+                if (attempt.thread != null) {
+                    attempt.thread.interrupt();
+                }
+                Node node = attempt.node;
+                currentAttempts.remove(node.id());
+                if (!attempt.fallback && dag.fallbackMethod(node.id()) != null) {
+                    try {
+                        submitAttemptLocked(node, true, attempt.args);
+                    } catch (RuntimeException rejection) {
+                        completion = nodeFailedLocked(node, rejection, true);
+                    }
+                } else {
+                    completion = nodeFailedLocked(node, timeoutFailure(attempt),
+                            attempt.fallback);
+                }
+            }
+            if (completion != null) {
+                publish(completion);
+            }
+        }
+
+        private boolean isStaleLocked(Attempt attempt) {
+            Node node = attempt.node;
+            return terminal || attempt.timedOut || nodeStatuses.get(node.id()) != Status.RUNNING
+                    || currentAttempts.get(node.id()) != attempt;
+        }
+
+        private Completion nodeFailedLocked(Node node, Throwable failure, boolean usedFallback) {
+            nodeStatuses.put(node.id(), Status.FAILED);
+            if (usedFallback) {
+                fallbackNodes.add(node.id());
+            }
+            running--;
+            currentAttempts.remove(node.id());
+            return finishLocked(Status.FAILED, node.id(), failure);
+        }
+
+        private static TimeoutException timeoutFailure(Attempt attempt) {
+            return new TimeoutException("Node '" + attempt.node.id() + "' "
+                    + (attempt.fallback ? "fallback" : "main logic")
+                    + " timed out after " + attempt.timeout.toMillis() + "ms");
+        }
+
+        private static void cancelTimer(Attempt attempt) {
+            if (attempt.timer != null) {
+                attempt.timer.cancel(false);
+                attempt.timer = null;
+            }
         }
 
         private Completion finishLocked(Status finalStatus, String failedNodeId, Throwable failure) {
@@ -303,13 +403,15 @@ public final class DagEngine implements AutoCloseable {
                     entry.setValue(Status.CANCELLED);
                 }
             }
-            for (Map.Entry<String, Thread> entry : runningThreads.entrySet()) {
-                Thread thread = entry.getValue();
+            for (Map.Entry<String, Attempt> entry : currentAttempts.entrySet()) {
+                Attempt attempt = entry.getValue();
+                cancelTimer(attempt);
+                Thread thread = attempt.thread;
                 if (thread != null && !entry.getKey().equals(failedNodeId)) {
                     threadsToInterrupt.add(thread);
                 }
             }
-            runningThreads.clear();
+            currentAttempts.clear();
             ready.clear();
             ExecutionResult result = new ExecutionResult(
                     executionId, finalStatus, nodeStatuses, outputs, fallbackNodes,
@@ -345,6 +447,26 @@ public final class DagEngine implements AutoCloseable {
                         + "' for node '" + node.id() + "'", e);
             } catch (InvocationTargetException e) {
                 throw e.getCause();
+            }
+        }
+
+        private final class Attempt {
+            private final Node node;
+            private final Method method;
+            private final List<Object> args;
+            private final boolean fallback;
+            private final Duration timeout;
+
+            private Thread thread;
+            private ScheduledFuture<?> timer;
+            private boolean timedOut;
+
+            private Attempt(Node node, Method method, List<Object> args, boolean fallback) {
+                this.node = node;
+                this.method = method;
+                this.args = args;
+                this.fallback = fallback;
+                this.timeout = node.timeout().orElse(null);
             }
         }
 
