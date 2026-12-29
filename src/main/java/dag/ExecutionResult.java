@@ -10,19 +10,29 @@ import java.util.Optional;
  */
 public final class ExecutionResult {
 
+    private final String executionId;
     private final Status status;
     private final Map<String, Status> nodeStatuses;
     private final Map<String, Object> outputs;
     private final String failedNodeId;
     private final Throwable failure;
 
-    ExecutionResult(Status status, Map<String, Status> nodeStatuses, Map<String, Object> outputs,
-                    String failedNodeId, Throwable failure) {
+    ExecutionResult(String executionId, Status status, Map<String, Status> nodeStatuses,
+                    Map<String, Object> outputs, String failedNodeId, Throwable failure) {
+        this.executionId = executionId;
         this.status = status;
         this.nodeStatuses = Collections.unmodifiableMap(new LinkedHashMap<>(nodeStatuses));
         this.outputs = Collections.unmodifiableMap(new LinkedHashMap<>(outputs));
         this.failedNodeId = failedNodeId;
         this.failure = failure;
+    }
+
+    /**
+     * Unique identifier of the execution that produced this result; matches
+     * {@link ExecutionHandle#executionId()}.
+     */
+    public String executionId() {
+        return executionId;
     }
 
     public Status status() {

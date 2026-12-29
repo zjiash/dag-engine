@@ -9,19 +9,37 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.OptionalInt;
+import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Executes {@link Dag} definitions asynchronously on a worker pool.
+ *
+ * <p>When built without an explicit {@link ExecutorService}, the engine owns a bounded pool sized
+ * to the number of available processors. {@link #close()} shuts down only an engine-owned pool; an
+ * executor supplied by the caller is left untouched.
  */
-public final class DagEngine {
+public final class DagEngine implements AutoCloseable {
 
     private final ExecutorService executor;
+    private final boolean ownsExecutor;
 
-    private DagEngine(ExecutorService executor) {
+    private DagEngine(ExecutorService executor, boolean ownsExecutor) {
         this.executor = executor;
+        this.ownsExecutor = ownsExecutor;
+    }
+
+    /**
+     * Shuts down the engine's self-created executor, if any. An executor provided by the caller is
+     * not shut down.
+     */
+    @Override
+    public void close() {
+        if (ownsExecutor) {
+            executor.shutdown();
+        }
     }
 
     public static Builder builder() {
@@ -46,8 +64,10 @@ public final class DagEngine {
         }
 
         public DagEngine build() {
-            ExecutorService resolved = executor != null ? executor : defaultExecutor();
-            return new DagEngine(resolved);
+            if (executor != null) {
+                return new DagEngine(executor, false);
+            }
+            return new DagEngine(defaultExecutor(), true);
         }
 
         private static ExecutorService defaultExecutor() {
@@ -66,6 +86,7 @@ public final class DagEngine {
 
         private final Dag dag;
         private final ExecutorService executor;
+        private final String executionId = UUID.randomUUID().toString();
         private final ExecutionHandle handle;
         private final Object lock = new Object();
         private final Map<String, Status> nodeStatuses = new LinkedHashMap<>();
@@ -86,7 +107,7 @@ public final class DagEngine {
         private Execution(Dag dag, ExecutorService executor) {
             this.dag = dag;
             this.executor = executor;
-            this.handle = new ExecutionHandle(this::cancel);
+            this.handle = new ExecutionHandle(executionId, this::cancel);
             OptionalInt limit = dag.maxParallelism();
             this.maxParallelism = limit.isPresent() ? limit.getAsInt() : null;
 
@@ -247,7 +268,7 @@ public final class DagEngine {
             runningThreads.clear();
             ready.clear();
             ExecutionResult result = new ExecutionResult(
-                    finalStatus, nodeStatuses, outputs, failedNodeId, failure);
+                    executionId, finalStatus, nodeStatuses, outputs, failedNodeId, failure);
             return new Completion(finalStatus, result, threadsToInterrupt);
         }
 
